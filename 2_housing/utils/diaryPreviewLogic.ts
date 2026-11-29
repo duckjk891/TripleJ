@@ -47,6 +47,18 @@ export function pickFocused<T extends { index: number | null }>(lists: T[][]): T
 
 export type PreviewPref = 'on' | 'off' | null;
 
+/** v3.456 [DiaryChorus] 서버가 잘라 주는 후렴 조각 길이(초) */
+export const CHORUS_CLIP_SEC = 30;
+
+/**
+ * v3.456 [DiaryChorus] 남의 발매 전(비공개) 곡인가 — 전체 곡은 못 듣고, 낙서에서 후렴 30초 조각만 들을 수 있다(대표 11-29).
+ * 내 곡이거나 공개 곡(또는 공개 여부를 모르는 옛 응답)이면 false.
+ */
+export function needsChorusClip(track: { is_public?: boolean; artist_id?: string | number | null } | null | undefined, myId: string | number | null | undefined): boolean {
+  if (!track || track.is_public !== false) return false;
+  return !myId || String(track.artist_id ?? '') !== String(myId);
+}
+
 /**
  * 낙서장에 들어올 때 음소거로 시작할지(대표 11-26: 듣던 곡이 있으면 음소거로 시작, 사용자가 끈 선택은 기억).
  *  · 직접 끈 적 있음(off) → 음소거  · 그 밖에 차트 플레이어로 듣는 중 → 이번엔 음소거  · 아니면 소리 켬

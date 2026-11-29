@@ -28,6 +28,7 @@ const CREDIT_LABELS: Record<string, string> = {
   diary_daily: '낙서하기', // v3.389
   club_create: '크루 만들기', // v3.395
   carol_wheel: '크리스마스 스타룰렛', // v3.438·v3.444
+  release_first: '차트 첫 발매 보상', // v3.456
 };
 
 // 사용·환불 대상(명사) — 표시 = '{명사} 사용' / '{명사} 환불'

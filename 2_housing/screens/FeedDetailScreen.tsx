@@ -20,6 +20,8 @@ import FeedBody from '../components/feed/FeedBody'; // v3.446 글·사진 순서
 import TrackRow, { RowTrack } from '../components/TrackRow';
 import TrackActionSheet from '../components/TrackActionSheet';
 import { playTrackNow } from '../services/playback';
+import { diaryPreview, useDiaryPreviewStore } from '../services/diaryPreview'; // v3.456 [DiaryChorus]
+import { needsChorusClip } from '../utils/diaryPreviewLogic';
 import { useIsChild } from '../utils/kidsMode';
 import { startStorySongFromFeed } from '../utils/makeLike'; // v3.410 [StorySong] 이 낙서로 노래 만들기
 import { DIARY_SONG_ENABLED } from '../utils/diary';
@@ -33,6 +35,8 @@ interface FeedTrack {
   duration_sec?: number;
   play_count?: number;
   like_count?: number;
+  is_public?: boolean;   // v3.456 [DiaryChorus] false = 발매 전 곡
+  artist_id?: string;
 }
 interface FeedBlock {
   type: string; // 'text' | 'track' | 'image'(v3.111)
@@ -128,13 +132,27 @@ export default function FeedDetailScreen() {
       return;
     }
     console.info('[DiaryBGM] 낙서 노래 자동 재생', { feed: String(feed.id).slice(-6), track: String(diarySong.id).slice(-6) });
-    playTrackNow(diarySong);
+    playDiaryTrack(diarySong);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [feed?.id, diarySong?.id]);
+
+  // v3.456 [DiaryChorus] 남의 발매 전 곡 = 후렴 30초 조각(메인 플레이어로는 못 들음). 화면을 떠나면 멈추고 듣던 곡 이어 재생.
+  const chorusTrackId = useDiaryPreviewStore((s) => s.activeTrackId);
+  const isLocked = (t: FeedTrack | null | undefined) => needsChorusClip(t, user?.id);
+  function playDiaryTrack(t: FeedTrack) {
+    if (isLocked(t) && feed?.id != null) diaryPreview.playChorus(String(feed.id), t);
+    else playTrackNow(t);
+  }
+  useFocusEffect(useCallback(() => () => diaryPreview.stopChorus(), []));
 
   // 재생 토글 — 현재 곡이면 일시정지/재개, 아니면 그 곡부터 재생(FeedScreen과 동일)
   const handleTrackTap = async (track: FeedTrack) => {
     if (!track?.id) return;
+    if (isLocked(track)) {
+      if (String(chorusTrackId) === String(track.id)) diaryPreview.stopChorus();
+      else playDiaryTrack(track);
+      return;
+    }
     const s = usePlayerStore.getState();
     if (String(s.track?.id) === String(track.id) && s.sound) {
       if (__DEV__) console.info('[FeedDetail] 트랙 토글', { id: track.id, pause: s.isPlaying });
@@ -160,10 +178,15 @@ export default function FeedDetailScreen() {
         <TrackRow
           track={rowTrack}
           liked={!!likedMap[String(track.id)]}
-          playBadge={isCurrent && isPlaying ? 'pause' : 'play'}
+          playBadge={(isCurrent && isPlaying) || String(chorusTrackId) === String(track.id) ? 'pause' : 'play'}
           onPress={() => { if (requireLogin()) handleTrackTap(track); }}
           onMore={() => { if (requireLogin()) setActionTrack(rowTrack); }}
         />
+        {needsChorusClip(track, user?.id) ? (
+          <AppText variant="caption" style={{ color: colors.text.secondary, marginTop: 4, marginLeft: 4 }}>
+            아직 발매 전 곡이라 후렴만 들을 수 있어요
+          </AppText>
+        ) : null}
       </View>
     );
   };
@@ -205,11 +228,11 @@ export default function FeedDetailScreen() {
     // v3.389 [Diary]: 일기(서버 diary_date 동반)는 공책 종이 위에 — FeedScreen 과 같은 모양
     // ('이 일기로 노래 만들기' 버튼은 대표 결정 ④A — 기능이 나오면 이 아래에 켠다)
     const isDiary = (feed?.kind || 'feed') === 'feed' && !!feed?.diary_date;
-    const otherPlaying = !!diarySong && isPlaying && String(nowId) !== String(diarySong.id);
+    const otherPlaying = !!diarySong && isPlaying && String(nowId) !== String(diarySong.id) && String(chorusTrackId) !== String(diarySong.id);
     return (
       <View>
         {otherPlaying ? (
-          <TouchableOpacity style={styles.diarySongBtn} activeOpacity={0.85} onPress={() => playTrackNow(diarySong as FeedTrack)}
+          <TouchableOpacity style={styles.diarySongBtn} activeOpacity={0.85} onPress={() => playDiaryTrack(diarySong as FeedTrack)}
             accessibilityLabel="이 낙서의 노래 듣기">
             <Feather name="play-circle" size={18} color="#fff" />
             <AppText style={styles.storySongText} numberOfLines={1}>이 낙서의 노래 듣기 · {diarySong?.title || ''}</AppText>

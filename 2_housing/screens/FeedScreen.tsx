@@ -28,7 +28,7 @@ import { useNakseoFont } from '../utils/nakseoFont'; // v3.400 낙서 본문 손
 import { DIARY_REWARD, DIARY_MIN_CHARS, kstToday, shiftMonth, fmtDiaryDateLong, backdateOptions } from '../utils/diary';
 // v3.449 [DiaryAutoBGM] 보이는 낙서의 곡을 후렴부터 자동 미리듣기(따로 도는 플레이어 — 재생목록·재생수 무관)
 import { diaryPreview, useDiaryPreviewStore } from '../services/diaryPreview';
-import { diarySongOf, pickFocused } from '../utils/diaryPreviewLogic';
+import { diarySongOf, needsChorusClip, pickFocused } from '../utils/diaryPreviewLogic';
 
 // v3.204 ⑥ → v3.213: 사용자 확정 문안 1스텝(Fab) — 로그인 시에만 노출(enabled=!!user)
 // v3.389 [Diary]: 일기장 문구
@@ -47,6 +47,8 @@ interface FeedTrack {
   duration_sec?: number;
   play_count?: number;   // v3.69: timeline엔 없음 — /tracks/{id} 병합으로 보강
   like_count?: number;
+  is_public?: boolean;   // v3.456 [DiaryChorus] false = 발매 전 곡
+  artist_id?: string;    // 곡 주인(서버 uploader_id)
 }
 interface FeedBlock {
   type: string; // 'text' | 'track' | 'image'(v3.111)
@@ -298,6 +300,16 @@ export default function FeedScreen() {
   // v3.69: 피드 내 재생 토글 — 현재 곡이면 일시정지/재개, 아니면 그 곡부터 재생(화면 유지)
   const handleTrackTap = async (track: FeedTrack) => {
     if (!track?.id) return;
+    // v3.456 [DiaryChorus] 남의 발매 전 곡은 메인으로 못 듣는다(서버 404) → 그 낙서의 후렴 조각을 바로 튼다
+    if (needsChorusClip(track, user?.id)) {
+      const owner = posts.find((p) => (p.blocks || []).some((b) => b.type === 'track' && String(b.track?.id) === String(track.id))
+        || String((p as any).bgm_track?.id) === String(track.id));
+      if (owner?.id != null) {
+        console.info('[DiaryChorus] 발매 전 곡 누름 → 후렴 조각', { track: String(track.id).slice(-6) });
+        diaryPreview.playChorus(String(owner.id), track);
+        return;
+      }
+    }
     // v3.449 [DiaryAutoBGM] 곡을 눌러 제대로 듣기 = 미리듣기는 비켜 줌(이번엔 음소거, 끈 선택 기억과는 별개)
     diaryPreview.yieldToMain();
     const s = usePlayerStore.getState();
@@ -345,6 +357,11 @@ export default function FeedScreen() {
           onPress={() => (user ? handleTrackTap(track) : setCtaVisible(true))}
           onMore={() => (user ? setActionTrack(rowTrack) : setCtaVisible(true))}
         />
+        {needsChorusClip(track, user?.id) ? (
+          <AppText variant="caption" style={{ color: colors.text.secondary, marginTop: 4, marginLeft: 4 }}>
+            아직 발매 전 곡이라 후렴만 들을 수 있어요
+          </AppText>
+        ) : null}
       </View>
     );
   };

@@ -12,12 +12,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { create } from 'zustand';
 import api, { BACKEND_BASE_URL, currentAuthToken } from './api';
 import { usePlayerStore } from '../stores/playerStore';
-import { initialMuted, previewEndSec, previewStartSec, shouldLoopBack, PreviewPref } from '../utils/diaryPreviewLogic';
+import { useAuthStore } from '../stores/authStore';
+import { CHORUS_CLIP_SEC, initialMuted, needsChorusClip, previewEndSec, previewStartSec, shouldLoopBack, PreviewPref } from '../utils/diaryPreviewLogic';
 
 const PREF_KEY = 'diary_preview_pref_v1';
 const FOCUS_DEBOUNCE_MS = 350;
 
-export interface PreviewTrack { id: string | number; title?: string; duration_sec?: number; is_public?: boolean }
+export interface PreviewTrack { id: string | number; title?: string; duration_sec?: number; is_public?: boolean; artist_id?: string | number | null }
 
 interface PreviewState {
   /** 낙서장 소리 꺼짐(음소거) */
@@ -41,6 +42,7 @@ let focusTimer: ReturnType<typeof setTimeout> | null = null;
 let gen = 0; // 시작 경합 방지(빠른 스크롤)
 let resumeMainPending = false; // 미리듣기 때문에 메인을 멈췄나
 let selfPausingMain = false;
+let manualChorus = false; // v3.456 낙서 상세·곡 누름으로 튼 후렴 조각(낙서장 화면 밖에서도 유지)
 const chorusCache = new Map<string, number | null>();
 
 const short = (id: unknown) => String(id ?? '').slice(-6);
@@ -78,6 +80,15 @@ function streamUrl(trackId: string): string {
   const base = `${BACKEND_BASE_URL}/api/tracks/stream-proxy/${encodeURIComponent(trackId)}`;
   return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
+
+// v3.456 [DiaryChorus] 남의 발매 전 곡 = 서버가 후렴부터 30초만 잘라 준 조각(그 낙서를 볼 수 있는 사람만)
+function chorusClipUrl(trackId: string, feedId: string): string {
+  const token = currentAuthToken();
+  const base = `${BACKEND_BASE_URL}/api/tracks/stream-proxy/${encodeURIComponent(trackId)}/chorus?feed_id=${encodeURIComponent(feedId)}`;
+  return token ? `${base}&token=${encodeURIComponent(token)}` : base;
+}
+
+const myId = () => useAuthStore.getState().user?.id ?? null;
 
 // ── 메인 플레이어 일시정지·이어 재생 ─────────────────────────
 function pauseMainForPreview() {
@@ -229,6 +240,7 @@ const engine: Engine = Platform.OS === 'web' ? webEngine() : nativeEngine();
 // ── 시작·정지 ───────────────────────────────────────────────
 function stopPreview(opts: { resumeMain: boolean }) {
   gen++;
+  manualChorus = false;
   const was = useDiaryPreviewStore.getState().activeTrackId;
   engine.stop();
   setUi({ activeFeedId: null, activeTrackId: null });
@@ -241,6 +253,17 @@ async function startPreview(feedId: string, track: PreviewTrack) {
   const myGen = ++gen;
   setUi({ activeFeedId: feedId, activeTrackId: trackId });
   pauseMainForPreview();
+  if (needsChorusClip(track, myId())) {
+    // 조각 자체가 후렴부터 시작 → 0초부터 30초 반복
+    console.info('[DiaryAutoBGM] 발매 전 곡 — 후렴 조각 재생', { feed: short(feedId), track: short(trackId), manual: manualChorus });
+    try {
+      await engine.start(chorusClipUrl(trackId, feedId), 0, CHORUS_CLIP_SEC, myGen);
+    } catch (err: any) {
+      console.warn('[DiaryAutoBGM] 후렴 조각 실패', { track: short(trackId), message: err?.message });
+      if (myGen === gen) setUi({ activeFeedId: null, activeTrackId: null });
+    }
+    return;
+  }
   const chorus = await chorusStartOf(trackId);
   if (myGen !== gen) return;
   const dur = typeof track.duration_sec === 'number' && track.duration_sec > 0 ? track.duration_sec : null;
@@ -322,6 +345,24 @@ export const diaryPreview = {
     if (useDiaryPreviewStore.getState().activeTrackId) console.info('[DiaryAutoBGM] 메인 재생으로 넘김');
     setUi({ muted: true });
     stopPreview({ resumeMain: false });
+  },
+  /**
+   * v3.456 [DiaryChorus] 남의 발매 전 곡을 눌렀거나 그 낙서 상세를 열었을 때 — 후렴 조각을 바로 튼다(메인 플레이어로는 못 들음).
+   * 낙서장 화면이면 소리를 켜 둔 상태가 되고(끈 선택 기억은 그대로), 상세 화면이면 떠날 때 stopChorus().
+   */
+  playChorus(feedId: string, track: PreviewTrack) {
+    if (Platform.OS === 'web') diaryPreview.unlockWeb();
+    setUi({ muted: false, blocked: false });
+    if (screenActive) focused = { feedId, track };
+    else manualChorus = true;
+    const ui = useDiaryPreviewStore.getState();
+    if (ui.activeFeedId === feedId && ui.activeTrackId === String(track.id)) return;
+    void startPreview(feedId, track).then(() => { if (!screenActive) manualChorus = true; });
+  },
+  /** 낙서 상세를 떠남 — 상세에서 튼 후렴 조각만 멈추고 듣던 곡 이어 재생 */
+  stopChorus() {
+    if (screenActive) return;
+    if (useDiaryPreviewStore.getState().activeTrackId) stopPreview({ resumeMain: true });
   },
   /** 웹: 손으로 누른 순간 미리듣기 element 를 깨워 둔다(아이폰 사파리 자동 재생 허용) */
   unlockWeb() {

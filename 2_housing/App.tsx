@@ -79,6 +79,7 @@ import { pushTargetFor, carolTarget } from './utils/pushTarget'; // v3.436
 import { captureWebCarolLink, takeWebCarolLink, newReadyCarols, markCarolsTold } from './utils/carolLink'; // v3.444
 import { useCarolStore } from './stores/carolStore';
 import { isChildNow } from './utils/kidsMode';
+import { fetchUnreleased, markNudged, nudgedToday, releaseNudgeText } from './utils/releaseNudge'; // v3.456 [ReleaseNudge]
 import DmInboxScreen from './screens/DmInboxScreen';
 import DmChatScreen from './screens/DmChatScreen';
 import NotificationsScreen from './screens/NotificationsScreen';
@@ -744,6 +745,33 @@ async function promptCarolReady() {
   }
 }
 
+// v3.456 [ReleaseNudge] 만들어 두고 발매하지 않은 곡이 있으면 접속 때 하루 1번 '발매하면 ⭐' 안내(대표 11-29)
+//  출석(1)·제작소(0.5)·캐롤(0.4) 다음, 알림 켜기(-1) 앞. [발매하러 가기] = 내 음악(곡 목록의 '차트에 업로드').
+let releaseNudgeBusy = false;
+async function promptReleaseNudge(reason: string) {
+  const uid = String(useAuthStore.getState().user?.id ?? '');
+  if (releaseNudgeBusy || !uid) return;
+  releaseNudgeBusy = true;
+  try {
+    if (await nudgedToday(uid)) return;
+    const info = await fetchUnreleased();
+    if (!info || info.count <= 0) return;
+    await waitModalTurn('release-nudge', 0.2).promise;
+    if (String(useAuthStore.getState().user?.id ?? '') !== uid || (await nudgedToday(uid))) return;
+    await markNudged(uid);
+    const { title, body } = releaseNudgeText(info);
+    console.info('[ReleaseNudge] 발매 안내', { reason, count: info.count, reward: info.reward });
+    showAlert(title, body, [
+      { text: '다음에', style: 'cancel' },
+      { text: '발매하러 가기', onPress: () => { (navigationRef.navigate as any)('MainTabs', { screen: 'MyMusic' }); } },
+    ]);
+  } catch (err: any) {
+    console.warn('[ReleaseNudge] 안내 실패', { message: err?.message });
+  } finally {
+    releaseNudgeBusy = false;
+  }
+}
+
 // v3.436 [PushNudge] 알림을 안 켠 회원이 들어오면 켜기 안내(대표 11-24) — 다른 자동 팝업이 모두 끝난 뒤(-1), 처음 쓴 날은 묻지 않음
 let pushNudgeBusy = false;
 async function promptPushNudge() {
@@ -846,6 +874,15 @@ function GlobalModals() {
       }
     })();
   }, [user, fetchBalance]);
+  // v3.456 [ReleaseNudge]: 들어왔을 때(로그인·앱 복귀) 발매하지 않은 곡이 있으면 하루 1번 안내
+  useEffect(() => {
+    if (!user) return undefined;
+    const t = setTimeout(() => { void promptReleaseNudge('login'); }, 4000);
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st === 'active') void promptReleaseNudge('foreground');
+    });
+    return () => { clearTimeout(t); sub.remove(); };
+  }, [user]);
   // v3.436 [PushNudge]: 들어왔을 때 알림이 꺼져 있으면 안내
   useEffect(() => {
     if (!user) return undefined;

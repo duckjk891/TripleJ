@@ -58,6 +58,8 @@ import { registerGenJob } from '../services/generationTracker';
 import { findInstJobForTrack } from '../services/genJobs/inst';
 import { useIsChild, useKidsPermission } from '../utils/kidsMode';
 import { ensureDeclaredAgeChecked, useSocialAgeGate } from '../utils/socialAgeGate';
+import { releaseRewardHint } from '../utils/releaseNudge'; // v3.456 [ReleaseNudge]
+import { usePointsStore } from '../stores/pointsStore';
 
 interface Track {
   id: number;
@@ -375,17 +377,26 @@ export default function MyMusicScreen({ navigation }: any) {
   };
 
   const handlePublishToChart = (trackId: string, title: string) => {
+    // v3.456 [ReleaseNudge] 저장만 해 두고 한 번도 발매하지 않은 곡이면 처음 발매 보상 안내(금액은 서버 값)
+    const t = tracks.find((x) => String(x.id) === String(trackId)) as any;
+    const reward = releaseRewardHint();
+    const firstRelease = !!t && t.is_public === false && t.publish_auto === true && !!reward;
     showAlert(
       '차트 업로드',
-      `"${title}"을(를) 차트에 공개하시겠습니까?`,
+      `"${title}"을(를) 차트에 공개하시겠습니까?${firstRelease ? `\n처음 발매하는 곡이라 ⭐${reward}를 드려요.` : ''}`,
       [
         { text: '취소', style: 'cancel' },
         {
           text: '업로드',
           onPress: async () => {
             try {
-              await api.put(`/tracks/${trackId}`, { is_public: true });
-              showAlert('완료', '차트에 업로드되었습니다!');
+              const res = await api.put(`/tracks/${trackId}`, { is_public: true });
+              const got = Number(res?.data?.release_reward) || 0;
+              if (got > 0) {
+                console.info('[ReleaseNudge] 첫 발매 보상', { track: String(trackId).slice(-6), got });
+                void usePointsStore.getState().fetchBalance();
+              }
+              showAlert('완료', got > 0 ? `차트에 업로드되었습니다!\n첫 발매 보상 ⭐${got}를 받았어요.` : '차트에 업로드되었습니다!');
               fetchTracks(true);
             } catch (err: any) {
               // v3.217 ②: report_blinded 곡 재공개 400 등 — 서버 메시지 그대로 표출
