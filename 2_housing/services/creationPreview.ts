@@ -9,6 +9,7 @@ import { Platform } from 'react-native';
 import { Asset } from 'expo-asset';
 import { create } from 'zustand';
 import { usePlayerStore } from '../stores/playerStore';
+import { applyPlaybackAudioMode } from './audioMode';
 import { previewBpm, previewKeyId } from '../utils/creationPreviewLogic';
 
 // Metro 는 정적 require 만 묶는다 — 파일 목록 그대로 나열
@@ -146,6 +147,10 @@ async function play(tag: string, mod: number | null) {
       el.onended = () => finished(myGen);
       await el.play();
     } else {
+      // v3.457 (DDui 11-29 신고 6b0bd53b): 아이폰 무음 스위치가 켜져 있으면 '멈추기'만 뜨고 소리가 안 났다.
+      //  오디오 모드(무음 모드에서도 재생)는 메인 곡을 틀 때만 걸려서, 이번 실행에 곡을 안 들었으면 기본값(무음 스위치 따름)이었음.
+      await applyPlaybackAudioMode();
+      if (myGen !== gen) return;
       const { createAudioPlayer } = require('expo-audio');
       const p = createAudioPlayer(mod, { updateInterval: 250 });
       nativePlayer = p;

@@ -12,6 +12,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { create } from 'zustand';
 import api, { BACKEND_BASE_URL, currentAuthToken } from './api';
 import { usePlayerStore } from '../stores/playerStore';
+import { applyPlaybackAudioMode } from './audioMode';
 import { useAuthStore } from '../stores/authStore';
 import { CHORUS_CLIP_SEC, initialMuted, needsChorusClip, previewEndSec, previewStartSec, shouldLoopBack, PreviewPref } from '../utils/diaryPreviewLogic';
 
@@ -137,6 +138,9 @@ const nativeEngine = (): Engine => {
   return {
     async start(url, start, durationHint, myGen) {
       release();
+      // v3.457: 무음 스위치가 켜진 아이폰에서도 소리 나게(작곡 미리 듣기 DDui 11-29 신고와 같은 원인 — 메인 곡을 안 틀었으면 모드 미적용)
+      await applyPlaybackAudioMode();
+      if (myGen !== gen) return;
       const { createAudioPlayer } = require('expo-audio');
       const p = createAudioPlayer({ uri: url }, { updateInterval: 500 });
       player = p;
