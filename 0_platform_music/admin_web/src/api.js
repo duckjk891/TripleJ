@@ -131,6 +131,11 @@ export const deleteOfficialFeed = (id) => API.delete(`/admin/feeds/${id}`);
 export const getFeedComments = (id) => API.get(`/admin/feeds/${id}/comments`);
 export const addOfficialComment = (id, text, parent_id = null) => API.post(`/admin/feeds/${id}/comments`, { text, parent_id });
 export const deleteOfficialComment = (commentId) => API.delete(`/admin/feeds/comments/${commentId}`);
+// v3.456 낙서장 관리
+export const getAdminDiary = (params) => API.get('/admin/feeds/diary', { params });
+export const getAdminDiaryDetail = (id) => API.get(`/admin/feeds/diary/${id}`);
+export const setAdminDiaryHidden = (id, hidden, reason = null) => API.post(`/admin/feeds/diary/${id}/hide`, { hidden, reason });
+export const setAdminDiaryPinned = (id, pinned) => API.post(`/admin/feeds/diary/${id}/pin`, { pinned });
 
 // ---- stars (별 = points) ----
 export const getPointSummary = () => API.get('/admin/points/summary');

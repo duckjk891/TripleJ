@@ -16,6 +16,7 @@ import AcquisitionPage from './pages/Acquisition';
 import StarsPage from './pages/Stars';
 import MessagesPage from './pages/Messages';
 import FeedsPage from './pages/Feeds';
+import DiaryPage from './pages/Diary';
 import IssuesPage from './pages/Issues';
 import LogsPage from './pages/Logs';
 import InquiriesPage from './pages/Inquiries';
@@ -46,6 +47,7 @@ export default function App() {
           <Route path="/stars" element={<Protected><StarsPage /></Protected>} />
           <Route path="/messages" element={<Protected><MessagesPage /></Protected>} />
           <Route path="/feeds" element={<Protected><FeedsPage /></Protected>} />
+          <Route path="/diary" element={<Protected><DiaryPage /></Protected>} />
           <Route path="/issues" element={<Protected><IssuesPage /></Protected>} />
           <Route path="/logs" element={<Protected><LogsPage /></Protected>} />
           <Route path="/inquiries" element={<Protected><InquiriesPage /></Protected>} />

@@ -11,6 +11,7 @@ const MENU = [
   { group: '소통 · 대응' },
   { to: '/messages', label: 'DM · 공지', icon: '💬', badge: 'cs' },
   { to: '/feeds', label: '피드', icon: '📝' },
+  { to: '/diary', label: '낙서장', icon: '📔' },
   { to: '/reports', label: '신고 처리', icon: '🚨', badge: 'reports' },
   { to: '/issues', label: '오류 신고', icon: '🐞', badge: 'issues' },
   { to: '/inquiries', label: '광고 문의', icon: '📮', badge: 'inquiries' },
