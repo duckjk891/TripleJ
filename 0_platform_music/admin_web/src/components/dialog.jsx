@@ -36,7 +36,7 @@ export function DialogHost() {
   const okResult = dlg.type === 'prompt' ? value : true;
 
   return (
-    <div className="modal-overlay" onClick={() => close(dlg.type === 'confirm' ? false : dlg.type === 'prompt' ? null : undefined)}>
+    <div className="modal-overlay" style={{ zIndex: 1100 }} onClick={() => close(dlg.type === 'confirm' ? false : dlg.type === 'prompt' ? null : undefined)}>
       <div className="modal" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
         <p style={{ whiteSpace: 'pre-line', lineHeight: 1.5 }}>{dlg.message}</p>
         {dlg.type === 'prompt' && (
