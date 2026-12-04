@@ -209,6 +209,22 @@ export async function engineStop(reason: string): Promise<void> {
   }
 }
 
+/**
+ * v3.463 [CarResume] 차 블루투스·'최근 재생' 이어 재생 허용 — 로그인(재생목록 주인 있음)일 때만.
+ * 비회원 재생목록은 앱을 다시 켜면 버리는 정책이라 끄고, 끄면 네이티브 저장분도 지운다. 옛 APK 는 함수가 없어 무시.
+ */
+let resumeEnabledSent: boolean | null = null;
+export function engineSetResumeEnabled(enabled: boolean): void {
+  if (resumeEnabledSent === enabled) return;
+  const fn = (MaidolPlayer as any)?.setResumeEnabled;
+  if (typeof fn !== 'function') return;
+  try {
+    fn.call(MaidolPlayer, enabled);
+    resumeEnabledSent = enabled;
+    console.warn('[CarResume] resume enabled', { enabled });
+  } catch {}
+}
+
 export function engineServiceAlive(): boolean {
   try {
     return !!MaidolPlayer?.isServiceAlive();

@@ -18,6 +18,7 @@ import {
   enginePlayNow,
   engineServiceAlive,
   engineSetRepeatOne,
+  engineSetResumeEnabled,
   engineSetUpcoming,
   engineShowsPlaying,
   engineSound,
@@ -29,6 +30,7 @@ import {
   keyTrack,
   trackIdOfKey,
 } from './nativePlayer';
+import { whenBootAuthSettled } from '../utils/bootAuth';
 import { AppState, Platform } from 'react-native';
 import { Audio } from 'expo-av';
 // v3.205: 다음 곡 로컬 프리다운로드 — expo-file-system v19+는 신 API에서
@@ -1362,25 +1364,66 @@ function initNativeEngineGlue(): void {
     prev = cur;
     scheduleEngineSync('store');
   });
-  // JS 만 다시 뜨고 서비스는 살아 있던 경우 — 같은 곡이면 이어받고, 모르는 곡이면 정리(유령 재생 방지)
-  if (engineServiceAlive()) {
-    (async () => {
+  // v3.463 [CarResume] 이어 재생(차 블루투스·'최근 재생')은 로그인(재생목록 주인 있음)일 때만 — 비회원 목록 폐기 정책과 같게
+  // 부팅 직후엔 로그인 복원 전이라 주인이 비어 있다 — 그때 '꺼짐'을 보내면 저장분이 지워지므로 복원이 끝난 뒤부터 맞춘다.
+  // 같은 이유로 이어받기도 복원 뒤에(복원이 재생목록·현재 곡을 계정 보관함 것으로 바꾸므로 그 위에 맞춘다).
+  void whenBootAuthSettled(10000).then(() => {
+    engineSetResumeEnabled(!!usePlayerStore.getState().queueOwnerId);
+    usePlayerStore.subscribe((s: any) => engineSetResumeEnabled(!!s.queueOwnerId));
+    void adoptNativePlayback('start');
+  });
+}
+
+/**
+ * 서비스는 재생 중인데 JS 가 그 재생을 모르는 경우(JS 만 다시 뜸 / v3.463 앱이 꺼진 동안 차 블루투스가 이어 재생)
+ * — 같은 곡이면 이어받고, 다른 곡이 '재생 중'이면 곡 정보를 받아 현재 곡으로 맞춘다(종전엔 정지 → 차에서 이어 듣던
+ * 노래가 앱을 여는 순간 끊겼다). 멈춰 있는 모르는 곡만 종전대로 정리(유령 재생 방지).
+ */
+let adoptInFlight = false;
+async function adoptNativePlayback(reason: string): Promise<void> {
+  if (adoptInFlight || !engineServiceAlive()) return;
+  adoptInFlight = true;
+  try {
+    const st = await engineGetState();
+    if (!st || !st.count) return;
+    const s = usePlayerStore.getState();
+    if (isEngineSound(s.sound)) return; // 이미 이어받음
+    const tid = trackIdOfKey(st.key);
+    if (tid && String(s.track?.id ?? '') === tid) {
+      s.setSound(engineSound as unknown as Audio.Sound);
+      s.setIsPlaying(engineShowsPlaying(st));
+      console.warn('[NativePlayer] adopted running playback', { trackId: tid, reason });
+      scheduleEngineSync('adopt');
+      return;
+    }
+    if (!tid || !engineShowsPlaying(st)) {
+      console.warn('[NativePlayer] orphan playback on start → stop', { nativeTrack: tid || null, storeTrack: s.track?.id ?? null, reason });
+      await engineStop('orphan-on-start');
+      return;
+    }
+    let track: any = s.queue.find((t: any) => String(t?.id) === tid) || null;
+    if (!track) {
       try {
-        const st = await engineGetState();
-        if (!st || !st.count) return;
-        const s = usePlayerStore.getState();
-        const tid = trackIdOfKey(st.key);
-        if (tid && String(s.track?.id ?? '') === tid) {
-          s.setSound(engineSound as unknown as Audio.Sound);
-          s.setIsPlaying(engineShowsPlaying(st));
-          console.warn('[NativePlayer] adopted running playback', { trackId: tid });
-          scheduleEngineSync('adopt');
-        } else {
-          console.warn('[NativePlayer] orphan playback on start → stop', { nativeTrack: tid || null, storeTrack: s.track?.id ?? null });
-          await engineStop('orphan-on-start');
-        }
-      } catch {}
-    })();
+        const res = await api.get(`/tracks/${tid}`);
+        if (res.data?.id) track = res.data;
+      } catch (err: any) {
+        console.warn('[CarResume] 곡 정보 조회 실패 — 재생은 그대로 둠', { trackId: tid, message: err?.message });
+      }
+    }
+    if (!track?.id) return;
+    const cur = usePlayerStore.getState();
+    if (isEngineSound(cur.sound)) return; // 조회 사이에 사용자가 다른 곡을 틀었다
+    let idx = cur.queue.findIndex((t: any) => String(t?.id) === tid);
+    if (idx < 0) idx = cur.placeNextAfterCurrent(track);
+    if (idx < 0) return;
+    cur.playTrackAtIndex(idx);
+    cur.setSound(engineSound as unknown as Audio.Sound);
+    cur.setIsPlaying(engineShowsPlaying(st));
+    console.warn('[CarResume] adopted resumed playback', { trackId: tid, idx, reason, positionMs: Math.round(st.positionMs || 0) });
+    scheduleEngineSync('adopt-resume');
+  } catch {
+  } finally {
+    adoptInFlight = false;
   }
 }
 
@@ -1399,6 +1442,8 @@ export function initPlaybackReconciler(): void {
   reconcilerSubscription = AppState.addEventListener('change', async (state) => {
     if (state !== 'active') return;
     const s = usePlayerStore.getState();
+    // v3.463 [CarResume] 앱이 뒤에 있는 동안 차 블루투스가 이어 재생을 시작했으면 화면으로 이어받는다
+    if (NATIVE_QUEUE_ENGINE && !isEngineSound(s.sound)) void adoptNativePlayback('active');
     if (!s.sound || !s.isPlaying) return;
     try {
       const st: any = await s.sound.getStatusAsync();

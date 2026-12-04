@@ -9,6 +9,8 @@
 //  · MediaSession 이 잠금화면·알림·블루투스·차(안드로이드 오토) 의 재생/일시정지/다음/이전을 직접 처리한다.
 //    다음 곡이 아직 목록에 없을 때 '다음'은 JS 에 알려(onNeedNext) 추천곡을 붙이게 한다.
 //  · 네트워크 순간 단절은 여기서 재시도한다(JS 가 잠들어 있어도 동작).
+//  · v3.463 [CarResume] 마지막 재생을 저장해 두고(ResumeStore), 서비스가 꺼진 뒤 차 블루투스·알림창 '최근 재생'이
+//    재생을 요청하면 그 곡·위치부터 이어 재생한다(onPlaybackResumption + MediaButtonReceiver).
 package expo.modules.maidolplayer
 
 import android.app.PendingIntent
@@ -36,9 +38,14 @@ import androidx.media3.session.MediaSession
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import androidx.media3.session.MediaSession.MediaItemsWithStartPosition
 
 internal const val TAG = "NativePlayer"
 private const val ROOT_ID = "maidol_root"
+/** v3.463 [CarResume] 알림창 '최근 재생'(시스템이 isRecent 로 묻는 루트) */
+private const val RECENT_ROOT_ID = "maidol_recent"
+/** 재생 중 위치 저장 간격 — 갑자기 꺼져도 이만큼 안쪽에서 이어진다 */
+private const val RESUME_SAVE_MS = 10_000L
 
 // 순간 단절 재시도 간격(ms) — 다 쓰면 최종 오류로 JS 에 알린다(JS 가 곡 소멸 여부를 보고 건너뛰기)
 private val RETRY_DELAYS_MS = longArrayOf(2_000, 5_000, 10_000, 20_000)
@@ -106,15 +113,36 @@ class MaidolPlaybackService : MediaLibraryService() {
   private val main = Handler(Looper.getMainLooper())
   private var retryRunnable: Runnable? = null
 
+  // v3.463 [CarResume] 재생 중엔 10초마다 위치 저장
+  private val resumeSaver = object : Runnable {
+    override fun run() {
+      val p = exo ?: return
+      saveResume()
+      if (p.isPlaying) main.postDelayed(this, RESUME_SAVE_MS)
+    }
+  }
+
+  private fun saveResume() {
+    val p = exo ?: return
+    try { ResumeStore.save(this, p) } catch (e: Exception) { Log.w(TAG, "[CarResume] save failed: ${e.message}") }
+  }
+
   private val serviceListener = object : Player.Listener {
     override fun onIsPlayingChanged(isPlaying: Boolean) {
       if (isPlaying) PlaybackShared.retryAttempt = 0
+      main.removeCallbacks(resumeSaver)
+      if (isPlaying) main.postDelayed(resumeSaver, RESUME_SAVE_MS) else saveResume()
+    }
+
+    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+      saveResume()
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
       cancelRetry()
       PlaybackShared.retryAttempt = 0
       Log.i(TAG, "[NativePlayer] transition → ${mediaItem?.mediaId} reason=$reason")
+      saveResume()
     }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
@@ -202,6 +230,8 @@ class MaidolPlaybackService : MediaLibraryService() {
     Log.i(TAG, "[NativePlayer] service destroyed")
     PlaybackShared.serviceAlive = false
     cancelRetry()
+    main.removeCallbacks(resumeSaver)
+    saveResume()
     session?.run {
       player.release()
       release()
@@ -245,6 +275,17 @@ class MaidolPlaybackService : MediaLibraryService() {
       browser: MediaSession.ControllerInfo,
       params: MediaLibraryService.LibraryParams?,
     ): ListenableFuture<LibraryResult<MediaItem>> {
+      // v3.463 [CarResume] 시스템 '최근 재생' 문의 — 이어 들을 곡이 있을 때만 답한다
+      if (params?.isRecent == true) {
+        if (ResumeStore.load(this@MaidolPlaybackService) == null) {
+          return Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_NOT_SUPPORTED))
+        }
+        val recent = MediaItem.Builder()
+          .setMediaId(RECENT_ROOT_ID)
+          .setMediaMetadata(MediaMetadata.Builder().setIsBrowsable(true).setIsPlayable(false).build())
+          .build()
+        return Futures.immediateFuture(LibraryResult.ofItem(recent, params))
+      }
       val root = MediaItem.Builder()
         .setMediaId(ROOT_ID)
         .setMediaMetadata(
@@ -269,7 +310,12 @@ class MaidolPlaybackService : MediaLibraryService() {
       params: MediaLibraryService.LibraryParams?,
     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
       val p = session.player
-      val items = if (parentId == ROOT_ID) (0 until p.mediaItemCount).map { p.getMediaItemAt(it) } else emptyList()
+      val items = when (parentId) {
+        ROOT_ID -> (0 until p.mediaItemCount).map { p.getMediaItemAt(it) }
+        // 최근 재생 = 마지막으로 듣던 곡 1개
+        RECENT_ROOT_ID -> ResumeStore.load(this@MaidolPlaybackService)?.let { listOf(it.items[it.index]) } ?: emptyList()
+        else -> emptyList()
+      }
       return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
     }
 
@@ -280,6 +326,40 @@ class MaidolPlaybackService : MediaLibraryService() {
     ): ListenableFuture<MutableList<MediaItem>> {
       val p = mediaSession.player
       return Futures.immediateFuture(mediaItems.map { resolveItem(it, p) }.toMutableList())
+    }
+
+    // v3.463 [CarResume] '최근 재생'에서 그 곡을 누름(빈 플레이어) → 저장된 목록·위치 통째로 되살린다
+    override fun onSetMediaItems(
+      mediaSession: MediaSession,
+      controller: MediaSession.ControllerInfo,
+      mediaItems: MutableList<MediaItem>,
+      startIndex: Int,
+      startPositionMs: Long,
+    ): ListenableFuture<MediaItemsWithStartPosition> {
+      val p = mediaSession.player
+      if (p.mediaItemCount == 0 && mediaItems.size == 1 && mediaItems[0].localConfiguration == null &&
+        mediaItems[0].requestMetadata.mediaUri == null) {
+        val snap = ResumeStore.load(this@MaidolPlaybackService)
+        if (snap != null && snap.items[snap.index].mediaId == mediaItems[0].mediaId) {
+          Log.i(TAG, "[CarResume] recent item tapped → restore ${snap.items.size} items @${snap.index}/${snap.positionMs}ms")
+          return Futures.immediateFuture(MediaItemsWithStartPosition(snap.items, snap.index, snap.positionMs))
+        }
+      }
+      return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
+    }
+
+    // v3.463 [CarResume] 서비스가 꺼진 뒤 차 블루투스(재생 버튼)·알림창 재개 → 마지막 곡·위치부터
+    override fun onPlaybackResumption(
+      mediaSession: MediaSession,
+      controller: MediaSession.ControllerInfo,
+    ): ListenableFuture<MediaItemsWithStartPosition> {
+      val snap = ResumeStore.load(this@MaidolPlaybackService)
+      if (snap == null) {
+        Log.i(TAG, "[CarResume] resumption requested by ${controller.packageName} — nothing saved/disabled")
+        return Futures.immediateFailedFuture(UnsupportedOperationException("no resumable playback"))
+      }
+      Log.i(TAG, "[CarResume] resumption by ${controller.packageName} → ${snap.items[snap.index].mediaId} @${snap.positionMs}ms (${snap.items.size} items)")
+      return Futures.immediateFuture(MediaItemsWithStartPosition(snap.items, snap.index, snap.positionMs))
     }
   }
 }

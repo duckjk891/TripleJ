@@ -35,6 +35,8 @@ export type NativePlayerEvents = {
 
 type NativeModuleShape = {
   isServiceAlive(): boolean;
+  /** v3.463 [CarResume] 1.3.4 APK 부터 — 옛 APK 에는 없다(호출 전 typeof 확인) */
+  setResumeEnabled?(enabled: boolean): void;
   playNow(item: NativeTrackItem, upcoming: NativeTrackItem[], repeatOne: boolean): Promise<NativePlayerState>;
   setUpcoming(upcoming: NativeTrackItem[]): Promise<NativePlayerState>;
   play(): Promise<NativePlayerState>;
