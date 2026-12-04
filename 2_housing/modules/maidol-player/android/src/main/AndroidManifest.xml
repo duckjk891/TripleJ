@@ -13,7 +13,19 @@
         <action android:name="androidx.media3.session.MediaLibraryService" />
         <action android:name="android.media.browse.MediaBrowserService" />
       </intent-filter>
+      <!-- v3.463 [CarResume] 재생 버튼을 이 서비스로(expo-audio 도 MediaSessionService 를 선언하므로 명시해 헷갈리지 않게) -->
+      <intent-filter>
+        <action android:name="android.intent.action.MEDIA_BUTTON" />
+      </intent-filter>
     </service>
+    <!-- v3.463 [CarResume] 서비스가 꺼져 있을 때 차 블루투스·이어폰 재생 버튼을 받아 마지막 곡을 이어 재생 -->
+    <receiver
+      android:name="androidx.media3.session.MediaButtonReceiver"
+      android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MEDIA_BUTTON" />
+      </intent-filter>
+    </receiver>
     <!-- 안드로이드 오토 미디어 앱 선언 -->
     <meta-data
       android:name="com.google.android.gms.car.application"

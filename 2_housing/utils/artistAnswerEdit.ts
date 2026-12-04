@@ -136,10 +136,13 @@ export function pendingFromAnswers(answers: StyleAnswers): {
   pendingName: string | null;
   pendingAge: string | null;
 } {
+  // v3.461 [SaveTrim]: 서버 저장 상한(성별 20·이름 50·나이 30자)에 맞춰 자른다 — 길게 적은 답이
+  // 저장 400 으로 완성 아티스트를 막던 문제(12-03 김수석). 생성 문구(conceptText)에는 원문이 그대로 실린다.
+  const cap = (v: string, n: number) => v.trim().slice(0, n).trim() || null;
   return {
-    pendingGender: answers.gender.trim() || null,
-    pendingName: answers.name.trim() || null,
-    pendingAge: answers.age.trim() || null,
+    pendingGender: cap(answers.gender, 20),
+    pendingName: cap(answers.name, 50),
+    pendingAge: cap(answers.age, 30),
   };
 }
 

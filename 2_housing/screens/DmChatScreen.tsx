@@ -31,6 +31,8 @@ import { deleteDmMessage, editDmMessage } from '../services/dmService'; // v3.40
 import { useAuthStore } from '../stores/authStore';
 import { AppText, Avatar } from '../components/ui';
 import ReportModal from '../components/ReportModal';
+import ChatDayDivider from '../components/ChatDayDivider'; // v3.434 날짜 구분선
+import { startsNewDay } from '../utils/chatDate';
 import { useIsChild, isChildRestrictedError } from '../utils/kidsMode';
 import { colors } from '../theme/colors';
 import { spacing, radius } from '../theme/spacing';
@@ -427,7 +429,10 @@ export default function DmChatScreen() {
     ? { onContextMenu: (e: any) => { e?.preventDefault?.(); if (!m.deleted) openMyMessageMenu(m); } }
     : {});
 
-  const renderMsg = ({ item }: { item: DmMessage }) => {
+  const renderMsg = ({ item, index }: { item: DmMessage; index: number }) => {
+    const at = parseUtc(item.created_at);
+    const prev = messages[index - 1];
+    const newDay = startsNewDay(at, prev ? parseUtc(prev.created_at) : null);
     const mine = user && String(item.sender_id) === String(user.id);
     const deleted = !!item.deleted;
     // v3.207(⑥)→v3.274: 이미지 메시지 — 한 말풍선에 이미지 세로 스택(최대 5장), 텍스트는 아래
@@ -458,7 +463,7 @@ export default function DmChatScreen() {
         ) : null}
       </View>
     );
-    return (
+    const row = (
       <View style={[styles.msgRow, mine ? styles.msgRowMine : styles.msgRowPeer]}>
         {onLong ? (
           <Pressable
@@ -485,6 +490,13 @@ export default function DmChatScreen() {
             </TouchableOpacity>
           ) : null}
         </View>
+      </View>
+    );
+    if (!newDay) return row;
+    return (
+      <View>
+        <ChatDayDivider date={at} />
+        {row}
       </View>
     );
   };

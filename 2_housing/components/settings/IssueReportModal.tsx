@@ -234,7 +234,9 @@ export default function IssueReportModal({ visible, onClose, initialReason, init
                   MAIDOL 운영팀이 확인 후 처리합니다. 추가 안내가 필요하면 알림 또는 메시지로 연락드려요.
                 </AppText>
                 {imageNotice ? <AppText style={styles.note}>{imageNotice}</AppText> : null}
-                <TouchableOpacity style={[styles.btn, styles.btnSubmit]} onPress={onClose}>
+                {/* v3.459: 접수 완료 화면은 가로 줄(btnRow) 밖 — btn 의 flex:1 이 세로로 작용해 버튼 높이가
+                    여백만 남고 '확인' 글자가 잘렸음(오리쟁이 12-01 신고 6b0e56da). 이 버튼만 flex 해제 */}
+                <TouchableOpacity style={[styles.btn, styles.btnSubmit, styles.btnDone]} onPress={onClose}>
                   <AppText style={styles.btnSubmitText}>확인</AppText>
                 </TouchableOpacity>
               </>
@@ -440,5 +442,6 @@ const styles = StyleSheet.create({
   },
   btnCancelText: { color: colors.text.secondary, fontSize: 15, fontWeight: '600' },
   btnSubmit: { backgroundColor: colors.accent.primary },
+  btnDone: { flex: 0, alignSelf: 'stretch', minHeight: 48 },
   btnSubmitText: { color: colors.text.primary, fontSize: 15, fontWeight: '700' },
 });

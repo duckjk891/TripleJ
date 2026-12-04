@@ -11,6 +11,7 @@ import {
   Image,
   TextInput,
   KeyboardAvoidingView,
+  ScrollView,
 } from 'react-native';
 import AppModal from '../components/AppModal'; // v3.400 iOS 창 겹침·팝업 무반응 방지
 import { Feather } from '@expo/vector-icons';
@@ -25,6 +26,8 @@ import TrackRow from '../components/TrackRow';
 import TrackActionSheet from '../components/TrackActionSheet';
 // v3.213: 플레이리스트 튜토리얼 완전 제거(사용자 확정 스펙 — 스텝·오버레이·seen 키 정리)
 import { useLikesStore } from '../stores/likesStore';
+import SortableTrackList from '../components/SortableTrackList';
+import { trackCoverUri } from '../utils/coverUri';
 
 interface Playlist {
   id: string;
@@ -56,6 +59,34 @@ export default function PlaylistScreen({ navigation }: any) {
   const [renameText, setRenameText] = useState('');
   const [actionTrack, setActionTrack] = useState<any | null>(null); // ⋮ 더보기 대상
   const likedMap = useLikesStore((s) => s.liked);
+  // v3.460 [PlOrder] 순서 바꾸기 모드 — 손잡이를 끌어 놓을 때마다 서버에 전체 순서 저장(오리쟁이 12-01 신고 6b0e56b9)
+  const [sorting, setSorting] = useState(false);
+  const [dragging, setDragging] = useState(false);
+
+  const handleReorder = async (from: number, to: number) => {
+    if (!selectedPlaylist) return;
+    const prev = playlistTracks;
+    const next = [...prev];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    setPlaylistTracks(next); // 먼저 옮겨 보여 주고, 실패하면 되돌림
+    try {
+      await api.put(`/playlists/${selectedPlaylist.id}/order`, {
+        track_ids: next.map((t: any) => String(t.id || t.track_id)),
+      });
+      if (__DEV__) console.info('[PlOrder] saved', { from, to, n: next.length });
+    } catch (e: any) {
+      const status = e?.response?.status;
+      console.warn('[PlOrder] save failed', { status, from, to });
+      if (status === 409) {
+        showAlert('알림', '그사이 곡 목록이 바뀌었어요. 새로 불러왔으니 다시 옮겨 주세요.');
+        fetchPlaylistTracks(selectedPlaylist.id);
+      } else {
+        setPlaylistTracks(prev);
+        showAlert('오류', '순서를 저장하지 못했어요. 잠시 후 다시 해 주세요.');
+      }
+    }
+  };
 
   const fetchPlaylists = useCallback(async () => {
     if (!user) return;
@@ -153,6 +184,7 @@ export default function PlaylistScreen({ navigation }: any) {
   };
 
   const handlePlaylistPress = (playlist: Playlist) => {
+    setSorting(false);
     setSelectedPlaylist(playlist);
     fetchPlaylistTracks(playlist.id);
   };
@@ -246,18 +278,44 @@ export default function PlaylistScreen({ navigation }: any) {
         // 플레이리스트 상세 - 곡 목록
         <View style={{ flex: 1 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 12 }}>
-            <TouchableOpacity onPress={() => { setSelectedPlaylist(null); setPlaylistTracks([]); }} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <TouchableOpacity onPress={() => { setSorting(false); setSelectedPlaylist(null); setPlaylistTracks([]); }} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
               <Feather name="arrow-left" size={16} color={colors.accent.primary} />
               <AppText style={{ color: colors.accent.primary, fontSize: 14 }}>목록으로</AppText>
             </TouchableOpacity>
-            <TouchableOpacity onPress={() => { setRenameText(selectedPlaylist.name || selectedPlaylist.title || ''); setShowRenameModal(true); }}>
-              <AppText style={{ color: colors.text.secondary, fontSize: 13 }}>이름 변경</AppText>
-            </TouchableOpacity>
+            {sorting ? (
+              <TouchableOpacity onPress={() => setSorting(false)} accessibilityLabel="순서 바꾸기 끝내기">
+                <AppText style={{ color: colors.accent.primary, fontSize: 14, fontWeight: '700' }}>완료</AppText>
+              </TouchableOpacity>
+            ) : (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 16 }}>
+                {playlistTracks.length > 1 ? (
+                  <TouchableOpacity onPress={() => setSorting(true)} accessibilityLabel="곡 순서 바꾸기">
+                    <AppText style={{ color: colors.text.secondary, fontSize: 13 }}>순서 바꾸기</AppText>
+                  </TouchableOpacity>
+                ) : null}
+                <TouchableOpacity onPress={() => { setRenameText(selectedPlaylist.name || selectedPlaylist.title || ''); setShowRenameModal(true); }}>
+                  <AppText style={{ color: colors.text.secondary, fontSize: 13 }}>이름 변경</AppText>
+                </TouchableOpacity>
+              </View>
+            )}
           </View>
           <AppText style={{ paddingHorizontal: 20, fontSize: 20, fontWeight: 'bold', color: colors.text.primary, marginBottom: 12 }}>{selectedPlaylist.name || selectedPlaylist.title}</AppText>
-          <AppText style={{ paddingHorizontal: 20, fontSize: 12, color: colors.text.muted, marginBottom: 12 }}>{playlistTracks.length}곡 · 길게 눌러서 삭제</AppText>
+          <AppText style={{ paddingHorizontal: 20, fontSize: 12, color: colors.text.muted, marginBottom: 12 }}>
+            {sorting
+              ? `${playlistTracks.length}곡 · 오른쪽 ≡ 를 잡고 위아래로 끌어 순서를 바꿔요`
+              : `${playlistTracks.length}곡 · 곡 오른쪽 ⋮ 에서 삭제`}
+          </AppText>
           {loadingTracks ? (
             <ActivityIndicator size="large" color={colors.accent.primary} style={{ marginTop: 20 }} />
+          ) : sorting && playlistTracks.length > 0 ? (
+            <ScrollView scrollEnabled={!dragging} contentContainerStyle={{ paddingBottom: playingTrack ? 140 : 80 }}>
+              <SortableTrackList
+                data={playlistTracks}
+                coverUri={(t) => trackCoverUri(t, 160)}
+                onReorder={handleReorder}
+                onDragging={setDragging}
+              />
+            </ScrollView>
           ) : playlistTracks.length > 0 ? (
             <FlatList
               data={playlistTracks}

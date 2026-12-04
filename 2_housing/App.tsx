@@ -1,3 +1,5 @@
+// v3.453 휴대폰 글자 크기와 무관하게 기본 크기 고정 — 반드시 맨 첫 줄(다른 모듈이 Text 를 쓰기 전)
+import { fixedFontScaleResult } from './utils/fixedFontScale';
 import { useEffect, useRef, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { Text, TouchableOpacity, View, Platform, LogBox, AppState } from 'react-native';
@@ -18,6 +20,8 @@ if (Platform.OS === 'android') {
 // v3.91: 콘솔/오류 이벤트를 백엔드 /_logs/frontend 로 배치 전송 (MAIDOL main.jsx 관행 — 모듈 초기화 시 1회)
 import { initRemoteLogger } from './utils/remoteLogger';
 initRemoteLogger();
+// v3.453 글자 크기 고정이 안 걸렸으면 기록(정상이면 조용히)
+if (Platform.OS !== 'web' && !(fixedFontScaleResult.text && fixedFontScaleResult.input && fixedFontScaleResult.animated)) console.warn('[FixedFontScale] 적용 실패', fixedFontScaleResult);
 // 화면 사용 분석(관리자 대시보드 '사용 분석' — 화면별 체류시간·이탈률)
 import { initScreenAnalytics, trackScreen } from './utils/screenAnalytics';
 import { recordRoute } from './utils/routeHistory';
@@ -29,7 +33,7 @@ import { AppText } from './components/ui';
 import { Feather } from '@expo/vector-icons';
 import { NavigationContainer, LinkingOptions } from '@react-navigation/native';
 import * as Linking from 'expo-linking';
-import { navigationRef, resetToChartTab } from './services/navigationRef';
+import { holdModalsUntilPastSplash, navigationRef, resetToChartTab } from './services/navigationRef';
 // v3.235 B5: 공유 링크 진입(`?track=`·`aidol://track/{id}`) → 곡 즉시 재생
 import {
   captureNativeTrackLink,
@@ -38,7 +42,7 @@ import {
   peekPendingTrackLink,
 } from './utils/trackLink';
 // v3.376 [DmLink] 메일 등 외부 링크 `?open=dm` → 메시지함
-import { captureWebDmLink, peekPendingDmLink, takePendingDmLink, captureNativeDmLink } from './utils/dmLink';
+import { captureWebDmLink, peekPendingDmLink, takePendingDmLink, captureNativeDmLink, requestDmInbox } from './utils/dmLink';
 import { captureNativeReferral, captureInstallReferrerOnce } from './utils/pendingReferral'; // v3.391 [AppLinks]
 import { openLoginModal } from './utils/loginModal';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
@@ -70,7 +74,12 @@ import {
 import { initRewardedAds } from './hooks/useRewardedSkipAd';
 import { waitModalTurn } from './utils/modalTurn'; // v3.384 [ModalTurn]
 import { getStarStationStatus, claimStarStationWithNotice, durationLabel } from './services/starStationService'; // v3.388
-import { initNativePush, onNativePushOpened, syncNativePushOnLogin, setNativePushAsker } from './services/pushService';
+import { initNativePush, onNativePushOpened, onWebPushOpened, syncNativePushOnLogin, setNativePushAsker, pushNudgeKind, markPushNudged, enablePushFromNudge } from './services/pushService';
+import { pushTargetFor, carolTarget } from './utils/pushTarget'; // v3.436
+import { captureWebCarolLink, takeWebCarolLink, newReadyCarols, markCarolsTold } from './utils/carolLink'; // v3.444
+import { useCarolStore } from './stores/carolStore';
+import { isChildNow } from './utils/kidsMode';
+import { fetchUnreleased, markNudged, nudgedToday, releaseNudgeText } from './utils/releaseNudge'; // v3.456 [ReleaseNudge]
 import DmInboxScreen from './screens/DmInboxScreen';
 import DmChatScreen from './screens/DmChatScreen';
 import NotificationsScreen from './screens/NotificationsScreen';
@@ -98,9 +107,12 @@ import CommunityScreen from './screens/CommunityScreen';
 import ClubCreateScreen from './screens/ClubCreateScreen';
 import ClubHomeScreen from './screens/ClubHomeScreen';
 import ClubChatScreen from './screens/ClubChatScreen'; // v3.252 크루 단톡방
+import CarolEventScreen from './screens/CarolEventScreen'; // v3.438 캐롤 크루 이벤트
 import ClubAlbumScreen from './screens/ClubAlbumScreen'; // v3.305 크루 앨범(대표곡·참여 미션)
 import { captureWebClubLink, captureNativeClubLink, peekPendingClubLink, takePendingClubLink } from './utils/clubLink';
 import { processPendingClubJoin } from './utils/clubJoin';
+import WinterLogo from './components/winter/WinterLogo'; // v3.442 [Winter]
+import { isWinterSeason } from './utils/winter';
 import MapScreen from './screens/MapScreen';
 import MyMusicScreen from './screens/MyMusicScreen';
 import SettingsScreen from './screens/SettingsScreen';
@@ -385,6 +397,7 @@ function MiniPlayerWrapper() {
 //   SNS 공유 영상 로고와 같은 글꼴(OFL, 'MAIDOL' 6글자만 담은 2KB 부분 글꼴). 로드 전·실패 시 기존 기본 글꼴 굵게.
 function LogoTitle() {
   const [logoFontReady] = useFonts({ MaidolLogo: require('./assets/fonts/MaidolLogo-InterBold.ttf') });
+  if (isWinterSeason()) return <WinterLogo height={18} />; // v3.442 [Winter] 눈 쌓인 로고
   const logoFont = logoFontReady ? { fontFamily: 'MaidolLogo', fontWeight: 'normal' as const } : null;
   return (
     <AppText variant="title2" style={[{ letterSpacing: 1 }, logoFont]}>
@@ -608,6 +621,25 @@ function MainTabs() {
           ),
         })}
       />
+      {/* v3.438 [Carol] 캐롤 크루 이벤트 — 숨김 탭(하단 탭바 유지) */}
+      <Tab.Screen
+        name="CarolEvent"
+        component={CarolEventScreen}
+        options={({ navigation }) => ({
+          tabBarButton: () => null,
+          tabBarItemStyle: { display: 'none' },
+          headerShown: true,
+          headerTitle: () => <AppText variant="subtitle">크리스마스 이벤트</AppText>,
+          headerStyle: { backgroundColor: colors.bg.deepest },
+          headerTintColor: colors.text.primary,
+          headerShadowVisible: false,
+          headerLeft: () => (
+            <TouchableOpacity onPress={() => navigation.navigate('Chart')} style={{ marginLeft: 12 }} accessibilityLabel="뒤로">
+              <Feather name="arrow-left" size={22} color={colors.text.primary} />
+            </TouchableOpacity>
+          ),
+        })}
+      />
       {/* v3.305 [ClubAlbum] 크루 앨범 — 숨김 탭(하단 탭바 유지). ← 는 그 크루 화면(플리·앨범 탭)으로 */}
       <Tab.Screen
         name="ClubAlbum"
@@ -685,6 +717,101 @@ async function promptStarStationIfFull(reason: string) {
   }
 }
 
+// v3.444 [Carol] 캐롤이 승인돼 스타룰렛을 돌릴 수 있게 되면 앱 안 팝업 1번(곡마다 기기당 1번) — 누르면 룰렛이 바로 열린다(대표 11-25)
+let carolPromptBusy = false;
+const onCarolScreen = () => navigationRef.isReady() && navigationRef.getCurrentRoute()?.name === 'CarolEvent';
+async function promptCarolReady() {
+  const uid = String(useAuthStore.getState().user?.id ?? '');
+  const st = useCarolStore.getState();
+  if (carolPromptBusy || !uid || !st.status?.active || st.uid !== uid || !st.status.ready) return;
+  carolPromptBusy = true;
+  try {
+    if (!(await newReadyCarols(st.status.submissions)).length) return;
+    await new Promise((r) => setTimeout(r, 900)); // 화면 전환 직후(웹 popstate)에 닫히지 않게
+    await waitModalTurn('carol-ready', 0.4).promise;
+    if (String(useAuthStore.getState().user?.id ?? '') !== uid) return;
+    const ready = await newReadyCarols(useCarolStore.getState().status?.submissions ?? []); // 기다리는 사이 돌렸으면 빠진다
+    if (!ready.length) return;
+    await markCarolsTold(ready);
+    if (onCarolScreen()) return; // 이벤트 화면에는 '돌리기' 버튼이 이미 보인다
+    console.info('[Carol] 스타룰렛 안내', { count: ready.length });
+    showAlert('스타룰렛을 돌릴 수 있어요', ready.length > 1
+      ? `캐롤 ${ready.length}곡이 승인됐어요. 곡마다 한 번씩 돌릴 수 있어요.`
+      : `「${(ready[0].title || '내 곡').slice(0, 30)}」이(가) 캐롤로 승인됐어요. 꽝 없이 ⭐를 받아요!`, [
+      { text: '나중에', style: 'cancel' },
+      { text: '룰렛 돌리기', onPress: () => { const t = carolTarget(ready[0].id); (navigationRef.navigate as any)(t.name, t.params); } },
+    ]);
+  } finally {
+    carolPromptBusy = false;
+  }
+}
+
+// v3.456 [ReleaseNudge] 만들어 두고 발매하지 않은 곡이 있으면 접속 때 하루 1번 '발매하면 ⭐' 안내(대표 11-29)
+//  출석(1)·제작소(0.5)·캐롤(0.4) 다음, 알림 켜기(-1) 앞. [발매하러 가기] = 내 음악(곡 목록의 '차트에 업로드').
+let releaseNudgeBusy = false;
+async function promptReleaseNudge(reason: string) {
+  const uid = String(useAuthStore.getState().user?.id ?? '');
+  if (releaseNudgeBusy || !uid) return;
+  releaseNudgeBusy = true;
+  try {
+    if (await nudgedToday(uid)) return;
+    const info = await fetchUnreleased();
+    if (!info || info.count <= 0) return;
+    await waitModalTurn('release-nudge', 0.2).promise;
+    if (String(useAuthStore.getState().user?.id ?? '') !== uid || (await nudgedToday(uid))) return;
+    await markNudged(uid);
+    const { title, body } = releaseNudgeText(info);
+    console.info('[ReleaseNudge] 발매 안내', { reason, count: info.count, reward: info.reward });
+    showAlert(title, body, [
+      { text: '다음에', style: 'cancel' },
+      { text: '발매하러 가기', onPress: () => { (navigationRef.navigate as any)('MainTabs', { screen: 'MyMusic' }); } },
+    ]);
+  } catch (err: any) {
+    console.warn('[ReleaseNudge] 안내 실패', { message: err?.message });
+  } finally {
+    releaseNudgeBusy = false;
+  }
+}
+
+// v3.436 [PushNudge] 알림을 안 켠 회원이 들어오면 켜기 안내(대표 11-24) — 다른 자동 팝업이 모두 끝난 뒤(-1), 처음 쓴 날은 묻지 않음
+let pushNudgeBusy = false;
+async function promptPushNudge() {
+  if (pushNudgeBusy || !useAuthStore.getState().user || isChildNow()) return;
+  pushNudgeBusy = true;
+  try {
+    const kind = await pushNudgeKind();
+    if (!kind) return;
+    await waitModalTurn('push-nudge', -1).promise;
+    if (!useAuthStore.getState().user) return;
+    await markPushNudged();
+    console.info('[PushNudge] 알림 켜기 안내', { kind });
+    showAlert('알림을 켜 볼까요?', '곡·커버가 완성됐을 때, 스타가 다 만들어졌을 때, 팔로우한 분의 새 곡과 낙서, 공지를 바로 알려드려요. 설정에서 언제든 끌 수 있어요.', [
+      { text: '나중에', style: 'cancel' },
+      {
+        text: kind === 'settings' ? '설정 열기' : '알림 켜기',
+        onPress: () => {
+          if (kind === 'settings') {
+            // 설정에서 켜고 돌아오면 그때 등록한다
+            const sub = AppState.addEventListener('change', (st) => {
+              if (st !== 'active') return;
+              sub.remove();
+              void syncNativePushOnLogin();
+            });
+            void Linking.openSettings();
+            return;
+          }
+          void enablePushFromNudge().then((res) => {
+            if (res === 'ok') showAlert('알림', '알림을 켰어요.');
+            else if (res === 'failed') showAlert('알림', '알림을 켜지 못했어요. 설정 화면에서 다시 켜 주세요.');
+          });
+        },
+      },
+    ]);
+  } finally {
+    pushNudgeBusy = false;
+  }
+}
+
 // 전역 모달(출석/초대) + 최초 로그인 시 출석 팝업 자동 오픈
 function GlobalModals() {
   const user = useAuthStore((s) => s.user);
@@ -748,6 +875,32 @@ function GlobalModals() {
       }
     })();
   }, [user, fetchBalance]);
+  // v3.456 [ReleaseNudge]: 들어왔을 때(로그인·앱 복귀) 발매하지 않은 곡이 있으면 하루 1번 안내
+  useEffect(() => {
+    if (!user) return undefined;
+    const t = setTimeout(() => { void promptReleaseNudge('login'); }, 4000);
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st === 'active') void promptReleaseNudge('foreground');
+    });
+    return () => { clearTimeout(t); sub.remove(); };
+  }, [user]);
+  // v3.436 [PushNudge]: 들어왔을 때 알림이 꺼져 있으면 안내
+  useEffect(() => {
+    if (!user) return undefined;
+    const t = setTimeout(() => { void promptPushNudge(); }, 6000);
+    return () => clearTimeout(t);
+  }, [user]);
+  // v3.444 [Carol]: 이벤트 상태를 새로 받을 때마다 확인(배너·앱 복귀) → 돌릴 룰렛이 있으면 1번 안내
+  useEffect(() => {
+    if (!user) return undefined;
+    const uid = String(user.id);
+    void promptCarolReady();
+    const off = useCarolStore.subscribe((st, prev) => { if (st.status !== prev.status) void promptCarolReady(); });
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st === 'active') void useCarolStore.getState().load(uid);
+    });
+    return () => { off(); sub.remove(); };
+  }, [user]);
   // v3.388 [StarStation]: 앱으로 돌아왔을 때도 다 찼으면 1번(같은 주기는 다시 안 띄움)
   useEffect(() => {
     if (!user) return undefined;
@@ -772,6 +925,8 @@ captureWebTrackLink();
 captureWebClubLink();
 captureWebIdentityReturn(); // v3.349 웹 본인확인 같은 탭 복귀(?identity=done&rid=&status=) 1회 캡처
 captureWebDmLink(); // v3.376 [DmLink] `?open=dm` 1회 캡처
+captureWebCarolLink(); // v3.444 `?carol=<신청id>` 1회 캡처(휴대폰 웹 푸시)
+holdModalsUntilPastSplash(); // v3.434 시작 화면 위에 팝업이 뜨지 않게 — 첫 렌더 전에 붙잡아 둔다
 
 // v3.235 B5: 링크 재생 소비 게이트 — 부팅 세션 정착(저장 토큰 복원 또는 웹 OAuth 콜백 로그인) 후에 소비한다.
 //  로그인 복원(restoreQueueFor)이 재생목록을 계정 보관함으로 교체하므로 그 뒤에 붙여야 링크 곡이 남고,
@@ -973,7 +1128,7 @@ function useOAuthCallback() {
 // v3.220 ②: 알림·메시지(목록·채팅방)도 설정처럼 미니플레이어 렌더만 숨김(재생은 유지)
 // v3.237: 공유 문구 화면(ShareCompose)도 숨김 — 하단 [공유하기] 버튼과 겹침 방지, 닫으면 복귀
 // v3.252: ClubChat(크루 채팅) — 입력바와 겹침 방지, DmChat 관행 동일
-const HIDE_MINIPLAYER_ROUTES = ['Settings', 'AudioSpike', 'Notifications', 'DmInbox', 'DmChat', 'ClubChat', 'ShareCompose'];
+const HIDE_MINIPLAYER_ROUTES = ['Settings', 'AudioSpike', 'Notifications', 'DmInbox', 'DmChat', 'ClubChat', 'ShareCompose', 'FeedCompose']; // v3.446: 낙서 쓰기 아래 사진 줄을 가리지 않게
 
 // v3.95(A-21): 딥링크 — aidol://feed/{id} · {웹/공유 URL}/feed/{id} → FeedDetail 착지.
 // FeedCard 공유 URL(`${BACKEND_BASE_URL}/feed/{id}`)과 경로 형식 일치.
@@ -1049,11 +1204,13 @@ export default function App() {
     const t = setTimeout(() => { void syncNativePushOnLogin(); }, 2500);
     return () => clearTimeout(t);
   }, [authUserId]);
-  // [FCM] 알림 채널·포그라운드 표시 1회 + 알림 탭 → 알림함(스플래시가 끝난 뒤 이동)
+  // [FCM] 알림 채널·포그라운드 표시 1회 + 알림 탭 → 해당 화면(스플래시가 끝난 뒤 이동)
   useEffect(() => {
     void initNativePush();
     let timer: ReturnType<typeof setInterval> | null = null;
-    const off = onNativePushOpened(() => {
+    const openTarget = (tag: string) => {
+      const target = pushTargetFor(tag); // v3.436
+      if (!target) return;
       if (timer) clearInterval(timer);
       let tries = 0;
       timer = setInterval(() => {
@@ -1062,14 +1219,21 @@ export default function App() {
         if (route && route !== 'Splash') {
           if (timer) clearInterval(timer);
           timer = null;
-          if (route !== 'Notifications') (navigationRef.navigate as any)('Notifications');
+          if (target.name === 'DmInbox') { requestDmInbox(); tryConsumeDmLink(); return; } // v3.448 로그인 확인 뒤 메시지함
+          if (route !== target.name || target.name !== 'Notifications') (navigationRef.navigate as any)(target.name, target.params);
         } else if (tries > 40) {
           if (timer) clearInterval(timer);
           timer = null;
         }
       }, 250);
-    });
-    return () => { off(); if (timer) clearInterval(timer); };
+    };
+    const off = onNativePushOpened(openTarget);
+    // v3.444 웹: 푸시가 새 창을 열었을 때(?carol=) 룰렛 바로 열기
+    // v3.448 웹: 열린 창에서 누른 푸시는 종류와 관계없이 앱과 같은 화면으로(sw.js 신호, 새로고침 없음)
+    const offWeb = onWebPushOpened(openTarget);
+    const carolId = takeWebCarolLink();
+    if (carolId) openTarget(`maidol-carol-${carolId}`);
+    return () => { off(); offWeb(); if (timer) clearInterval(timer); };
   }, []);
   // v3.208: AdMob MobileAds 초기화 + 테스트 기기 등록 1회 — Expo Go/web 은 내부에서 안전 no-op
   useEffect(() => { initRewardedAds(); }, []);
@@ -1099,6 +1263,7 @@ export default function App() {
     // v3.235 B5: Splash 이탈 첫 시점(컨테이너 ready + 라우트 ≠ Splash)에 대기 중인 링크 재생 소비
     tryConsumeTrackLink();
     tryConsumeClubLink(); // v3.305 [ClubLink]
+    if (!dmLinkAuthUnsub) tryConsumeDmLink(); // v3.448 시작 화면이 끝나는 즉시(전에는 10초 뒤) — 로그인 창은 화면을 옮길 때마다 다시 띄우지 않음
   };
   return (
     <SafeAreaProvider>

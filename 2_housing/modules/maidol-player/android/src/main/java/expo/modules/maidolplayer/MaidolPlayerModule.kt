@@ -137,6 +137,12 @@ class MaidolPlayerModule : Module() {
     /** 이 프로세스에 재생 서비스가 살아 있는지(앱을 다시 열었을 때 재생 중인 곡 이어받기 판단용) */
     Function("isServiceAlive") { PlaybackShared.serviceAlive }
 
+    /** v3.463 [CarResume] 이어 재생 허용(로그인) 여부 — 끄면 저장분도 지운다(비회원·로그아웃) */
+    Function("setResumeEnabled") { enabled: Boolean ->
+      appContext.reactContext?.applicationContext?.let { ResumeStore.setEnabled(it, enabled) }
+      Unit
+    }
+
     AsyncFunction("playNow") { item: TrackItem, upcoming: List<TrackItem>, repeatOne: Boolean, promise: Promise ->
       withController(promise) { c ->
         doPlayNow(c, item, upcoming, repeatOne)

@@ -3,7 +3,7 @@
     "name": "MAIDOL",
     "slug": "triplej-studio",
     "scheme": "aidol",
-    "version": "1.3.3",
+    "version": "1.3.4",
     "runtimeVersion": {
       "policy": "fingerprint"
     },

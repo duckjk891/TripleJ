@@ -51,13 +51,15 @@ import { getFatigueStatus } from '../services/fatigueService';
 import { showFatigueCooldownDialog } from '../utils/fatigueGate';
 // v3.114: 내 채널(피드·커뮤니티) — MAIDOL 내 채널 구성 반영. FeedCard·이미지 블록(v3.111) 재사용
 import FeedCard from '../components/feed/FeedCard';
-import FeedImageBlock, { feedImageUri } from '../components/feed/FeedImageBlock';
+import FeedBody from '../components/feed/FeedBody'; // v3.446 글·사진 순서대로
 import { playTrackNow } from '../services/playback';
 // v3.228 W1: Inst. job 전역 추적(작업실 말풍선·도착 알림·재시작 환불 정리) — 곡별 서버 claim은 그대로
 import { registerGenJob } from '../services/generationTracker';
 import { findInstJobForTrack } from '../services/genJobs/inst';
 import { useIsChild, useKidsPermission } from '../utils/kidsMode';
 import { ensureDeclaredAgeChecked, useSocialAgeGate } from '../utils/socialAgeGate';
+import { releaseRewardHint } from '../utils/releaseNudge'; // v3.456 [ReleaseNudge]
+import { usePointsStore } from '../stores/pointsStore';
 
 interface Track {
   id: number;
@@ -375,17 +377,26 @@ export default function MyMusicScreen({ navigation }: any) {
   };
 
   const handlePublishToChart = (trackId: string, title: string) => {
+    // v3.456 [ReleaseNudge] 저장만 해 두고 한 번도 발매하지 않은 곡이면 처음 발매 보상 안내(금액은 서버 값)
+    const t = tracks.find((x) => String(x.id) === String(trackId)) as any;
+    const reward = releaseRewardHint();
+    const firstRelease = !!t && t.is_public === false && t.publish_auto === true && !!reward;
     showAlert(
       '차트 업로드',
-      `"${title}"을(를) 차트에 공개하시겠습니까?`,
+      `"${title}"을(를) 차트에 공개하시겠습니까?${firstRelease ? `\n처음 발매하는 곡이라 ⭐${reward}를 드려요.` : ''}`,
       [
         { text: '취소', style: 'cancel' },
         {
           text: '업로드',
           onPress: async () => {
             try {
-              await api.put(`/tracks/${trackId}`, { is_public: true });
-              showAlert('완료', '차트에 업로드되었습니다!');
+              const res = await api.put(`/tracks/${trackId}`, { is_public: true });
+              const got = Number(res?.data?.release_reward) || 0;
+              if (got > 0) {
+                console.info('[ReleaseNudge] 첫 발매 보상', { track: String(trackId).slice(-6), got });
+                void usePointsStore.getState().fetchBalance();
+              }
+              showAlert('완료', got > 0 ? `차트에 업로드되었습니다!\n첫 발매 보상 ⭐${got}를 받았어요.` : '차트에 업로드되었습니다!');
               fetchTracks(true);
             } catch (err: any) {
               // v3.217 ②: report_blinded 곡 재공개 400 등 — 서버 메시지 그대로 표출
@@ -692,6 +703,7 @@ export default function MyMusicScreen({ navigation }: any) {
   const renderTrack = ({ item }: { item: Track }) => (
     <TrackRow
       track={{ ...item, id: String(item.id) }}
+      hideAgency
       liked={!!likedMap[String(item.id)]}
       onPress={() => navigation.getParent()?.navigate('Player', { track: item })}
       onMore={() => setActionTrack(item)}
@@ -715,10 +727,8 @@ export default function MyMusicScreen({ navigation }: any) {
   const renderFeed = ({ item }: { item: any }) => {
     const blocks: any[] = item.blocks || [];
     const rawText = blocks.filter((b) => b.type === 'text' && b.text);
-    const textBlocks = rawText.filter((b) => !parseItemMarker(b.text));
     const itemBlocks = rawText.map((b) => parseItemMarker(b.text)).filter(Boolean) as FeedItemAttach[];
     const trackBlocks = blocks.filter((b) => b.type === 'track' && b.track?.id);
-    const imageBlocks = blocks.filter((b) => b.type === 'image' && (b.image_url || b.object_name));
     const queue = trackBlocks.map((b) => b.track);
     return (
       <TouchableOpacity
@@ -736,13 +746,7 @@ export default function MyMusicScreen({ navigation }: any) {
           onPressAuthor={() => navigation.getParent()?.navigate('UserChannel', { authorId: user.id, name: user.nickname })}
           renderBlocks={() => (
             <View>
-              {textBlocks.map((b, i) => (
-                <AppText key={`t${i}`} style={styles.feedBody}>{b.text}</AppText>
-              ))}
-              {imageBlocks.map((b, i) => {
-                const uri = feedImageUri(b);
-                return uri ? <FeedImageBlock key={`im${i}`} uri={uri} /> : null;
-              })}
+              <FeedBody blocks={blocks} variant="plain" textStyle={styles.feedBody} />
               {trackBlocks.map((b, i) => (
                 <View key={`tr${i}`} style={styles.feedTrackWrap}>
                   <TrackRow
@@ -827,6 +831,22 @@ export default function MyMusicScreen({ navigation }: any) {
               <AppText style={styles.growthName} numberOfLines={1}>{displayLabel}님</AppText>
             </View>
             {/* v3.115: LV 배지 제거 — 레벨 표시는 마이페이지에서 뺀다(대표 지시) */}
+            {/* v3.462 [MyChannelBtn]: 비어 있던 오른쪽 자리에 내 채널 바로가기(오리쟁이 12-01 요청 6b0e5758, 대표 1안) */}
+            {user?.id ? (
+              <TouchableOpacity
+                style={styles.myChannelBtn}
+                activeOpacity={0.7}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                onPress={() => {
+                  console.info('[MyChannelBtn] open', { userId: String(user.id) });
+                  navigation.getParent()?.navigate('UserChannel', { authorId: user.id, name: user.nickname });
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="내 채널로 가기"
+              >
+                <AppText style={styles.myChannelBtnText}>내 채널 ›</AppText>
+              </TouchableOpacity>
+            ) : null}
           </View>
           {/* v3.115: 지표 5종 — 발매곡/앨범/재생/팔로워/팔로잉 (레벨 지표 제거). 5열이라 라벨은 짧게 */}
           <View style={styles.growthStatsRow}>
@@ -1350,6 +1370,18 @@ const styles = StyleSheet.create({
     fontSize: 18,
     color: colors.text.primary,
     fontWeight: '700',
+  },
+  myChannelBtn: {
+    marginLeft: 10,
+    backgroundColor: 'rgba(255,255,255,0.95)',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  myChannelBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#3C3489',
   },
   // v3.115: levelBadge* 스타일 제거(레벨 표시 삭제와 짝)
   growthStatsRow: {

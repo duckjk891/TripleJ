@@ -267,6 +267,10 @@ export default function PlayerScreen({ route, navigation }: any) {
   const mvSeekingRef = useRef(false);
   const mvRateRef = useRef(1); // v3.392: 네이티브 MV 영상 속도(미세 따라잡기)
   const mvStalledRef = useRef(false); // v3.392: 곡 버퍼링으로 영상을 멈춰 둔 상태
+  // v3.458 [MvSaver] 데이터가 느리면(곡 끊김·영상이 못 따라옴) 영상을 쉬고 커버+자막으로 — 곡이 먼저(대표 11-30 안드로이드·데이터)
+  const [mvRest, setMvRest] = useState(false);
+  const mvStrainRef = useRef<{ songStallAt: number; vidBufAt: number; hits: number[] }>({ songStallAt: 0, vidBufAt: 0, hits: [] });
+  const mvLastSeekAtRef = useRef(0);
   const [lyricsTimeline, setLyricsTimeline] = useState<LyricSegment[]>([]);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const lyricsFetchedRef = useRef<string | null>(null);                 // timeline 조회한 트랙
@@ -955,6 +959,41 @@ export default function PlayerScreen({ route, navigation }: any) {
     return () => { void engineSetProgressInterval(1000); };
   }, [mediaTab]);
 
+  // v3.458 [MvSaver] 곡이 바뀌면 영상 쉬기 해제(곡마다 다시 시도)
+  useEffect(() => {
+    setMvRest(false);
+    mvStrainRef.current = { songStallAt: 0, vidBufAt: 0, hits: [] };
+  }, [currentId]);
+  // 1.5초 넘게 이어진 끊김(곡 버퍼링 or 곡은 나오는데 영상만 버퍼링)을 1번으로 센다 — 1분 안에 2번이면 영상을 쉰다.
+  // 한 번에 4초 넘게 끊기면 바로 쉰다. 영상을 내리면(Video 해제) 받던 영상 데이터도 멈춰 곡이 데이터를 다 쓴다.
+  const noteMvStrain = (kind: 'song' | 'video', stalled: boolean) => {
+    const s = mvStrainRef.current;
+    const key = kind === 'song' ? 'songStallAt' : 'vidBufAt';
+    const now = Date.now();
+    if (!stalled) { s[key] = 0; return; }
+    if (!s[key]) { s[key] = now; return; }
+    const lasted = now - s[key];
+    if (lasted < 1500) return;
+    if (lasted < 4000 && s.hits.some((t) => now - t < 3000)) return; // 같은 끊김을 두 번 세지 않음
+    s.hits = [...s.hits.filter((t) => now - t < 60000), now];
+    if (s.hits.length >= 2 || lasted >= 4000) {
+      console.warn('[MvSaver] 데이터가 느려 MV 영상 쉬기', { kind, lastedMs: lasted, hits: s.hits.length, track: currentId });
+      setMvRest(true);
+    }
+  };
+  useEffect(() => {
+    if (!NATIVE_QUEUE_ENGINE || mediaTab !== 'mv' || !hasMv || mvRest || !isPlaying) return undefined;
+    const t = setInterval(() => noteMvStrain('song', engineSongStalled()), 500);
+    return () => clearInterval(t);
+  }, [mediaTab, hasMv, mvRest, isPlaying, currentId]);
+  const resumeMvFromRest = () => {
+    console.info('[MvSaver] 영상 다시 보기', { track: currentId });
+    mvStrainRef.current = { songStallAt: 0, vidBufAt: 0, hits: [] };
+    setMvRest(false);
+  };
+  // 폰(앱)은 가벼운 MV(480p·소리 없음)가 있으면 그걸로 — 웹은 원래 화질
+  const mvUri: string | null = (Platform.OS !== 'web' && (fullTrack as any)?.music_video_url_light) || (fullTrack as any)?.music_video_url || null;
+
   const setMvRate = (rate: number) => {
     const v = mvRef.current;
     if (!v || Math.abs(mvRateRef.current - rate) < 0.01) return;
@@ -984,10 +1023,15 @@ export default function PlayerScreen({ route, navigation }: any) {
       }
       return;
     }
+    // v3.458 [MvSaver]: 곡은 나오는데 영상만 버퍼링 = 영상이 데이터를 못 따라옴 → 끊김으로 센다
+    noteMvStrain('video', !!(isPlaying && st.isBuffering && !st.isPlaying));
     if (!st.isPlaying) return;
     const drift = (st.positionMillis ?? 0) - songNowMs(); // + = 영상이 앞섬
     if (Math.abs(drift) > 300) {
       setMvRate(1);
+      // v3.458: 이동은 2초에 한 번까지 — 느린 데이터에서 계속 이동하면 매번 새로 받느라 더 늦어지던 문제
+      if (Date.now() - mvLastSeekAtRef.current < 2000) return;
+      mvLastSeekAtRef.current = Date.now();
       void syncMvToSong('drift');
     } else if (Math.abs(drift) > 40) {
       setMvRate(Math.max(0.9, Math.min(1.1, 1 - (drift / 1000) * 0.5)));
@@ -1390,9 +1434,20 @@ export default function PlayerScreen({ route, navigation }: any) {
           // v3.371(대표): 가로는 화면 끝까지, 높이는 커버와 같게 — 영상은 잘리지 않게 가운데(남는 위아래는 검정).
           // 컨트롤은 아래 재생바·재생 버튼(곡)이 담당 — 영상은 음소거로 곡 위치를 따라간다.
           <View ref={mvFrameRef} style={[styles.mvFrame, { height: coverH }]} onLayout={(e) => setMvFrameW(e.nativeEvent.layout.width)}>
+            {mvRest || !mvUri ? (
+              // v3.458 [MvSaver]: 영상을 쉬는 동안 — 커버 + 자막(곡 시계 그대로), 누르면 영상 다시
+              <>
+                {coverUri ? (
+                  <Image source={{ uri: coverUri }} style={StyleSheet.absoluteFill} resizeMode="contain" />
+                ) : null}
+                <TouchableOpacity style={styles.mvRestChip} onPress={resumeMvFromRest} accessibilityLabel="영상 다시 보기">
+                  <AppText style={styles.mvRestChipText}>데이터가 느려 영상을 잠시 쉬어요 · 영상 다시 보기</AppText>
+                </TouchableOpacity>
+              </>
+            ) : (
             <Video
               ref={mvRef}
-              source={{ uri: (fullTrack as any).music_video_url }}
+              source={{ uri: mvUri }}
               style={StyleSheet.absoluteFill}
               // 웹: <video> 가 원본 크기(1920×1080)로 그려져 왼쪽 위만 보이던 문제 — 틀에 꽉 채우고 비율 유지
               videoStyle={{ width: '100%', height: '100%', objectFit: 'contain' } as any}
@@ -1412,6 +1467,7 @@ export default function PlayerScreen({ route, navigation }: any) {
               }}
               onError={(e: any) => console.error('[PlayerScreen] MV 재생 실패', { message: e?.message || String(e) })}
             />
+            )}
             {(() => {
               // v3.372 자막 — 기준은 '영상 높이'(1080px 기준값 비율): 글자 3.87%, 자간 -0.069em, 기울기 -11.9°,
               // 그림자 2px/1080(0.19%) 검정 60%, 글자 아랫선(베이스라인)이 영상 바닥에서 7.4% 위, 가운데, 흰색.
@@ -2135,6 +2191,9 @@ const styles = StyleSheet.create({
   // v3.371: MV 탭 — 가로 화면 끝까지 × 커버 높이, 영상은 비율 유지 가운데(남는 곳 검정)
   mvFrame: { alignSelf: 'stretch', backgroundColor: '#000', overflow: 'hidden' },
   mvSubWrap: { position: 'absolute', alignItems: 'center' },
+  // v3.458 [MvSaver] 영상 쉬는 중 안내(위쪽 가운데, 누르면 영상 다시)
+  mvRestChip: { position: 'absolute', top: 8, alignSelf: 'center', backgroundColor: 'rgba(0,0,0,0.6)', borderRadius: 14, paddingHorizontal: 12, paddingVertical: 6 },
+  mvRestChipText: { color: '#fff', fontSize: 12 },
   // v3.171: AI 생성 뱃지 (커버 우하단 — MAIDOL v137 관행)
   aiBadge: {
     position: 'absolute', right: 8, bottom: 8,

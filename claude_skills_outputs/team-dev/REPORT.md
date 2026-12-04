@@ -5056,3 +5056,17 @@ iOS 세션 요청(대표 10-27: 아이폰 6s 화면 끄고 재생 중 1분 뒤 �
 - 변경(8b8d937): utils/storeLinks `CARD_QR_APP_INSTALL = false` 스위치 — PlayerScreen 명함 진입(fromCard)의 15초 설치 팝업·CTA 스토어 이동을 끔. CTA '내 이야기로 노래 만들기' = PC 와 같은 흐름(비회원 가입 → 작업실, 회원 작업실).
 - 배포: 깨끗한 워크트리(origin/frontend) 빌드 → app.maidol.ai.kr. 실측(안드로이드 휴대폰 크기): maidol.ai.kr/c/{곡} → 재생 화면, 20초 지나도 설치 팝업 없음, CTA → 웹 회원가입(after=studio).
 - 되돌리기: 앱 업데이트(Play 1.3.3 출시 + OTA) 끝나면 스위치 true + 웹 배포.
+
+## 2026-11-12 운영 데이터 — 「더 나오려는 것을 막는 것일뿐」 MV 게시·자막 시간 보정·공지 (대표 지시)
+- 대표: "서버 자막 시간 고치고, 공지 작성하고, 뮤비에 대머리 김부장처럼 자막 입혀서 게시" (자막은 영상에 박지 않고 앱 MV 탭이 겹쳐 그림).
+- 자막 시간: 로컬 음성 인식(faster-whisper large-v3-turbo, 음원 외부 전송 없음)으로 대조 — 서버 타이밍은 반복(4절·브릿지·브레이크) 포함 거의 정확. generations 6aa11cd7 variants.0.timestamps 2곳만 보정: [98] 「내 심장이 말하잖아」 start 167.473→169.3, [74] 「아직 끝난 게 아냐」 end 129.979→123.9 (API 표시 169.00 / 123.60). 백업 EC2 /home/ubuntu/maidol/logs/mv_attach_6aa11e86_20261112.json.
+- MV: 만화체 전곡 편집 v6(Kling 4.0 + Seedance 2.5, Real-ESRGAN 업스케일) → 스트리밍본 1280×720 2.3Mbps faststart 61MB, images 버킷 mv/manual/6aa11e86…/mv_v1_web.mp4 + 원본 mv_v1_original.mp4, mv_jobs 6af575a6(source=admin_upload, attached_track_id) — 김부장(6ad087dc)과 같은 형태. 공개 API has_music_video=true·MV URL 206 확인.
+- 공지: lovvepearl 피드 6af5787d(글+곡+2:12 장면 사진, notice_pinned=True) — 김부장 MV 글과 같은 방식, 대표 승인 문구. /feeds/notices 첫 글 확인. 팔로워 알림 팬아웃은 하지 않음(직접 삽입).
+
+## v3.437 — 2026-11-24 — 곡 목록에 '아티스트 · 기획사' 표시 (오리쟁이님 11-10 신고 6af2c535, OTA 반영 · 웹 미반영)
+- 계기: 서로 다른 회원의 같은 이름 아티스트 '진주'가 차트에 나란히 보여 헷갈림. 대표 결정(11-11): 이름 중복 허용, 누구의 아티스트인지 구분 표시. 표시 방식은 대표 선택(11-24) '항상 기획사 함께 표시'.
+- 서버 변경 없음: 곡 응답에 agency_name(=업로더 닉네임)이 이미 있음(신곡·TOP100·일간·주간·월간 각 100곡 모두 확인).
+- 앱: utils/artistLine.ts + 공용 TrackRow·재생목록(DraggableQueue). 아티스트 없이 낸 곡(서버가 아티스트=기획사명으로 채움)은 이름 하나만. 내 음악·한 사람의 채널·앨범 수록곡은 hideAgency 로 생략. 외부 공유 문구는 그대로(닉네임 비노출).
+- 검증: tsc 0, 표기 규칙 9/9. 로컬 웹(운영 API 읽기 전용 중계, 휴대폰 폭) 신곡 탭에서 「세 캔 건배」 진주 · 오리쟁이 / 「소주 한 잔」 진주 · lovvepearl 구분 확인, 콘솔 오류 0. 설치 앱 실기기 미확인.
+- OTA(11-24, 대표 "OTA 보내"): production 안드로이드 2c3db1d9(직전 f2018602) · iOS c68816dd(직전 2a2ee9ac). 운영 manifest id·번들 해시 일치, 번들에 artistLine·hideAgency 와 v3.434·v3.435 포함 확인. v3.436(푸시, 미커밋)은 들어 있지 않음. 되돌리기 = `eas update:republish --group <직전>`.
+- 남은 일: 웹 배포(맥에서만 가능 — v3.432~ 와 함께), 실기기 확인, 오리쟁이님 완료 안내 DM(대표 승인 후 운영·CS — 신고 화면이 웹 차트라 웹 배포 뒤).
