@@ -872,6 +872,14 @@ function makeStatusCallback(newTrack: any): (status: any) => void {
       // v3.229 [PlayRecord]: 이 콜백의 store 쓰기(위치·길이) 동안 곡 귀속을 콜백에 묶인 곡으로 고정
       // (setDuration 직후 해제 — 아래 didJustFinish의 곡 전환 쓰기는 store.track 귀속)
       prEngineTrackId = newTrack?.id != null ? String(newTrack.id) : null;
+      // v3.463 [CarResume] 아이폰: 차 블루투스가 끊기면 expo-audio 가 멈추고(oldDeviceUnavailable), 다시 타면 차의 재생 신호
+      // (잠금화면 원격 명령)로 같은 플레이어가 그 위치부터 이어 재생한다 — 앱이 뒤에 살아 있을 때. 실차 확인용 기록만 남긴다.
+      if (Platform.OS === 'ios' && AppState.currentState !== 'active' && s.isPlaying !== !!status.isPlaying) {
+        console.warn(status.isPlaying ? '[CarResume] ios resumed in background' : '[CarResume] ios paused in background', {
+          trackId: newTrack?.id ?? null,
+          positionMs: Math.round(status.positionMillis || 0),
+        });
+      }
       s.setIsPlaying(status.isPlaying);
       s.setPosition(status.positionMillis || 0);
       // v3.192: duration 방어 보정 — Xing 헤더 없는 VBR MP3는 엔진이 duration을 짧게 오판.
