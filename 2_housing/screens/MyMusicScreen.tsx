@@ -831,6 +831,22 @@ export default function MyMusicScreen({ navigation }: any) {
               <AppText style={styles.growthName} numberOfLines={1}>{displayLabel}님</AppText>
             </View>
             {/* v3.115: LV 배지 제거 — 레벨 표시는 마이페이지에서 뺀다(대표 지시) */}
+            {/* v3.462 [MyChannelBtn]: 비어 있던 오른쪽 자리에 내 채널 바로가기(오리쟁이 12-01 요청 6b0e5758, 대표 1안) */}
+            {user?.id ? (
+              <TouchableOpacity
+                style={styles.myChannelBtn}
+                activeOpacity={0.7}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                onPress={() => {
+                  console.info('[MyChannelBtn] open', { userId: String(user.id) });
+                  navigation.getParent()?.navigate('UserChannel', { authorId: user.id, name: user.nickname });
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="내 채널로 가기"
+              >
+                <AppText style={styles.myChannelBtnText}>내 채널 ›</AppText>
+              </TouchableOpacity>
+            ) : null}
           </View>
           {/* v3.115: 지표 5종 — 발매곡/앨범/재생/팔로워/팔로잉 (레벨 지표 제거). 5열이라 라벨은 짧게 */}
           <View style={styles.growthStatsRow}>
@@ -1354,6 +1370,18 @@ const styles = StyleSheet.create({
     fontSize: 18,
     color: colors.text.primary,
     fontWeight: '700',
+  },
+  myChannelBtn: {
+    marginLeft: 10,
+    backgroundColor: 'rgba(255,255,255,0.95)',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  myChannelBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#3C3489',
   },
   // v3.115: levelBadge* 스타일 제거(레벨 표시 삭제와 짝)
   growthStatsRow: {
