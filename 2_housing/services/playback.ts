@@ -1372,12 +1372,12 @@ function initNativeEngineGlue(): void {
     prev = cur;
     scheduleEngineSync('store');
   });
-  // v3.463 [CarResume] 이어 재생(차 블루투스·'최근 재생')은 로그인(재생목록 주인 있음)일 때만 — 비회원 목록 폐기 정책과 같게
-  // 부팅 직후엔 로그인 복원 전이라 주인이 비어 있다 — 그때 '꺼짐'을 보내면 저장분이 지워지므로 복원이 끝난 뒤부터 맞춘다.
-  // 같은 이유로 이어받기도 복원 뒤에(복원이 재생목록·현재 곡을 계정 보관함 것으로 바꾸므로 그 위에 맞춘다).
+  // v3.463 [CarResume] 이어 재생(차 블루투스·'최근 재생')
+  // v3.463c(12-05 대표 결정) 비회원도 이어 듣기 — 아이폰(앱 살아 있으면 회원·비회원 모두 이어짐)과 똑같이 맞춤.
+  //   저장분은 폰 안에만 남고(서버 전송 없음) 비공개 곡은 저장하지 않는다.
+  // 이어받기는 로그인 복원 뒤에(복원이 재생목록·현재 곡을 계정 보관함 것으로 바꾸므로 그 위에 맞춘다).
   void whenBootAuthSettled(10000).then(() => {
-    engineSetResumeEnabled(!!usePlayerStore.getState().queueOwnerId);
-    usePlayerStore.subscribe((s: any) => engineSetResumeEnabled(!!s.queueOwnerId));
+    engineSetResumeEnabled(true);
     void adoptNativePlayback('start');
   });
 }
