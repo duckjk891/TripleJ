@@ -18,6 +18,7 @@ import { AppText } from '../components/ui';
 import AnswerEditModal from '../components/AnswerEditModal';
 // v3.281 [SectionLyrics]: 가사 확인/수정 단계 — 곡 구성별 아코디언 편집기
 import SectionLyricsEditor from '../components/lyrics/SectionLyricsEditor';
+import LyricsFullEditor from '../components/lyrics/LyricsFullEditor'; // v3.464 [LyricsFullEdit]
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import Slider from '@react-native-community/slider';
 import { Switch } from 'react-native';
@@ -240,6 +241,7 @@ export default function MusicGenerationScreen({ navigation }: Props) {
   const [editedLyrics, setEditedLyrics] = useState(
     draftAnswers ? draftAnswers.editedLyrics : lyricsStore.generatedLyrics || musicStore.lyrics || ''
   );
+  const [fullEditOpen, setFullEditOpen] = useState(false); // v3.464 [LyricsFullEdit]
   const [selectedGenre, setSelectedGenre] = useState(
     draftAnswers ? draftAnswers.selectedGenre : lyricsStore.genre || musicStore.genre || ''
   );
@@ -2001,6 +2003,7 @@ export default function MusicGenerationScreen({ navigation }: Props) {
                 maxHeight={sectionLyricsMaxHeight}
                 inputStyle={[styles.lyricsInput, styles.sectionLyricsRawInput, { maxHeight: rawLyricsMaxHeight }]}
                 placeholder="가사를 입력하세요"
+                onOpenFullEdit={() => setFullEditOpen(true)}
               />
             </View>
             <TouchableOpacity
@@ -2780,6 +2783,20 @@ export default function MusicGenerationScreen({ navigation }: Props) {
   // v3.330 [VocalAge]: 230(목소리 나이)은 보컬 스타일(4) 다음 칸으로 표시
   const displayedStep = step === 230 ? 5 : step >= 100 ? totalSteps : Math.min(step + 1, totalSteps);
   const progressPct = (displayedStep / totalSteps) * 100;
+
+  // v3.464 [LyricsFullEdit]: [전체 편집] = 전체 화면 편집기(화면 본문 대신, 키보드 피하기는 화면 기본값)
+  if (fullEditOpen) {
+    return (
+      <KeyboardAvoid style={styles.container}>
+        <LyricsFullEditor
+          value={editedLyrics}
+          draftKey="compose"
+          onCancel={() => setFullEditOpen(false)}
+          onSave={(text) => { setEditedLyrics(text); setFullEditOpen(false); }}
+        />
+      </KeyboardAvoid>
+    );
+  }
 
   return (
     <KeyboardAvoid style={styles.container} iosOffset={140}>
