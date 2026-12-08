@@ -17,7 +17,6 @@ import { AppText } from '../components/ui';
 // v3.204(④): 답변 편집 UX 통일 — 선택지형 스텝은 확인 팝업 없이 즉시 편집 모달(작사 디렉터 기준)
 import AnswerEditModal from '../components/AnswerEditModal';
 // v3.281 [SectionLyrics]: 가사 확인/수정 단계 — 곡 구성별 아코디언 편집기
-import SectionLyricsEditor from '../components/lyrics/SectionLyricsEditor';
 import LyricsFullEditor from '../components/lyrics/LyricsFullEditor'; // v3.464 [LyricsFullEdit]
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import Slider from '@react-native-community/slider';
@@ -184,9 +183,6 @@ export default function MusicGenerationScreen({ navigation }: Props) {
   // v3.281 [SectionLyrics]: 하단 입력 영역의 구성별 편집기 카드 목록 최대 높이(키보드가 올라와도 진행바·확인 버튼이 남게)
   const { height: windowHeight } = useWindowDimensions();
   const sectionLyricsMaxHeight = Math.round(Math.min(300, Math.max(170, windowHeight * 0.32)));
-  // v3.398(김수석 DM 10-20 "가사 전체편집할 때 모바일에서 5줄밖에 안 보여요"): 전체 편집 입력칸은 lyricsInput 의
-  //   maxHeight 200 에 묶여 있었다 → 화면 높이의 40%(200~360px)까지 늘려 10~14줄이 보이게.
-  const rawLyricsMaxHeight = Math.round(Math.min(360, Math.max(200, windowHeight * 0.4)));
   const musicStore = useMusicStore();
   const lyricsStore = useLyricsStore();
 
@@ -1996,15 +1992,24 @@ export default function MusicGenerationScreen({ navigation }: Props) {
           <View style={inputAreaStyle}>
             {/* v3.281 [SectionLyrics]: 구성별(벌스·후렴·브릿지) 아코디언 편집 — 하단 입력 영역이라 고정 높이(내부 스크롤).
                 태그 없는 가사는 기존 단일 입력(styles.lyricsInput) 폴백. 확정 로직(handleLyricsConfirm)은 그대로. */}
+            {/* v3.464b [LyricsFullEdit] (대표 12-08 "완전히 하나로"): 칸 안 편집 없앰 — 가사 미리보기 + [가사 수정] = 전체 화면 편집기 하나 */}
             <View style={styles.sectionLyricsWrap}>
-              <SectionLyricsEditor
-                value={editedLyrics}
-                onChange={setEditedLyrics}
-                maxHeight={sectionLyricsMaxHeight}
-                inputStyle={[styles.lyricsInput, styles.sectionLyricsRawInput, { maxHeight: rawLyricsMaxHeight }]}
-                placeholder="가사를 입력하세요"
-                onOpenFullEdit={() => setFullEditOpen(true)}
-              />
+              <ScrollView
+                style={[styles.lyricsPreviewBox, { maxHeight: sectionLyricsMaxHeight }]}
+                nestedScrollEnabled
+              >
+                <AppText style={[styles.lyricsPreviewText, !editedLyrics.trim() && { color: colors.text.muted }]}>
+                  {editedLyrics.trim() ? editedLyrics : '가사가 비어 있어요. [가사 수정]을 눌러 적어 주세요.'}
+                </AppText>
+              </ScrollView>
+              <TouchableOpacity
+                style={styles.lyricsEditOpenBtn}
+                onPress={() => setFullEditOpen(true)}
+                activeOpacity={0.7}
+                accessibilityLabel="가사 수정"
+              >
+                <AppText style={styles.lyricsEditOpenText}>가사 수정</AppText>
+              </TouchableOpacity>
             </View>
             <TouchableOpacity
               style={[styles.confirmButton, !editedLyrics.trim() && styles.confirmButtonDisabled]}
@@ -3048,8 +3053,32 @@ const styles = StyleSheet.create({
   sectionLyricsWrap: {
     marginBottom: 10,
   },
-  sectionLyricsRawInput: {
-    marginBottom: 0,
+  lyricsPreviewBox: {
+    backgroundColor: colors.bg.surface1,
+    borderWidth: 1,
+    borderColor: colors.border.subtle,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  lyricsPreviewText: {
+    color: colors.text.primary,
+    fontSize: 14,
+    lineHeight: 22,
+  },
+  lyricsEditOpenBtn: {
+    marginTop: 8,
+    alignSelf: 'stretch',
+    alignItems: 'center',
+    paddingVertical: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.accent.primary,
+  },
+  lyricsEditOpenText: {
+    color: colors.accent.primary,
+    fontSize: 14,
+    fontWeight: '700',
   },
   // Lyrics input (step 0)
   lyricsInput: {

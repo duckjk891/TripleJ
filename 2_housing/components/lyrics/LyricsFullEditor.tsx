@@ -67,10 +67,33 @@ export default function LyricsFullEditor({ value, draftKey, onSave, onCancel, to
   const [showRestored, setShowRestored] = useState(init.restored);
   const [syncPrompt, setSyncPrompt] = useState<SyncPrompt | null>(null);
   const [active, setActive] = useState(0);
+  // v3.464b '한 칸으로 보기'(대표 12-08 "완전히 하나로"): 구성 이름([Verse 3] 등)까지 통째로 고치는 한 칸 입력.
+  const [mode, setMode] = useState<'sections' | 'raw'>('sections');
+  const [rawText, setRawText] = useState('');
 
-  const hasSections = sections.length > 0;
+  const hasSections = mode === 'sections' && sections.length > 0;
   const chips = useMemo(() => chipLabels(sections), [sections]);
-  const text = useMemo(() => buildLyricsText(preamble, sections), [preamble, sections]);
+  const sectionText = useMemo(() => buildLyricsText(preamble, sections), [preamble, sections]);
+  const text = mode === 'raw' ? rawText : sectionText;
+
+  const toRaw = () => {
+    setRawText(sectionText);
+    setSyncPrompt(null);
+    setMode('raw');
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+    console.info('[LyricsFullEdit] mode raw');
+  };
+  const toSections = () => {
+    const parsed = parseLyricsSections(rawText || '');
+    sectionYRef.current = [];
+    chipXRef.current = [];
+    setPreamble(parsed.preamble);
+    setSections(parsed.sections);
+    setActive(0);
+    setMode('sections');
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+    console.info('[LyricsFullEdit] mode sections', { sections: parsed.sections.length });
+  };
   const dirty = text !== value;
 
   useEffect(() => {
@@ -176,7 +199,8 @@ export default function LyricsFullEditor({ value, draftKey, onSave, onCancel, to
     return IS_WEB ? { height: h } : { minHeight: h };
   };
 
-  const preambleShown = !hasSections || preamble.trim().length > 0;
+  const preambleShown = mode === 'sections' && (sections.length === 0 || preamble.trim().length > 0);
+  const canToggle = mode === 'raw' || sections.length > 0;
 
   return (
     <View style={[styles.root, topInset && { paddingTop: insets.top + 4 }]}>
@@ -220,9 +244,20 @@ export default function LyricsFullEditor({ value, draftKey, onSave, onCancel, to
         </ScrollView>
       )}
 
-      <AppText style={styles.autoSave}>
-        {dirty ? '고치는 내용은 자동으로 보관돼요' : '칸을 눌러 바로 고칠 수 있어요'}
-      </AppText>
+      <View style={styles.subRow}>
+        <AppText style={styles.autoSave} numberOfLines={1}>
+          {dirty ? '고치는 내용은 자동으로 보관돼요' : '칸을 눌러 바로 고칠 수 있어요'}
+        </AppText>
+        {canToggle && (
+          <TouchableOpacity
+            onPress={mode === 'raw' ? toSections : toRaw}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+          >
+            <AppText style={styles.modeToggle}>{mode === 'raw' ? '구성별로 보기' : '한 칸으로 보기'}</AppText>
+          </TouchableOpacity>
+        )}
+      </View>
 
       {showRestored && (
         <View style={styles.notice}>
@@ -257,6 +292,18 @@ export default function LyricsFullEditor({ value, draftKey, onSave, onCancel, to
         onScroll={onScroll}
         scrollEventThrottle={64}
       >
+        {mode === 'raw' && (
+          <TextInput
+            style={[styles.input, inputStyleFor(rawText)]}
+            value={rawText}
+            onChangeText={setRawText}
+            multiline
+            scrollEnabled={false}
+            textAlignVertical="top"
+            placeholder="[Verse 1] 처럼 구성 이름도 함께 적을 수 있어요"
+            placeholderTextColor={colors.text.muted}
+          />
+        )}
         {preambleShown && (
           <TextInput
             style={[styles.input, inputStyleFor(preamble)]}
@@ -269,7 +316,7 @@ export default function LyricsFullEditor({ value, draftKey, onSave, onCancel, to
             placeholderTextColor={colors.text.muted}
           />
         )}
-        {sections.map((s, i) => {
+        {mode === 'sections' && sections.map((s, i) => {
           const peers = peerChipNames(sections, i, chips);
           return (
             <View
@@ -326,7 +373,9 @@ const styles = StyleSheet.create({
   chipOn: { backgroundColor: colors.accent.primary, borderColor: colors.accent.primary },
   chipText: { fontSize: 13, color: colors.text.secondary, fontWeight: '600' },
   chipTextOn: { color: '#fff' },
-  autoSave: { fontSize: 12, color: colors.text.muted, paddingHorizontal: 16, paddingTop: 6, paddingBottom: 4 },
+  subRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingTop: 6, paddingBottom: 4, gap: 8 },
+  autoSave: { fontSize: 12, color: colors.text.muted, flexShrink: 1 },
+  modeToggle: { fontSize: 13, color: colors.accent.primary, fontWeight: '700' },
   notice: {
     marginHorizontal: 12, marginTop: 6, padding: 10, borderRadius: 10,
     backgroundColor: colors.bg.surface1, borderWidth: 1, borderColor: colors.border.subtle,
