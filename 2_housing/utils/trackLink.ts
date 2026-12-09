@@ -37,6 +37,8 @@ export interface PendingTrackLink {
   view?: TrackLinkView;
   /** v3.418: 명함 QR 진입(`?src=card`) */
   card?: boolean;
+  /** v3.465: 유튜브 설명 링크 진입(`maidol.ai.kr/y/{id}` → `?src=yt`) */
+  youtube?: boolean;
 }
 
 /** v3.386: `view` 허용값 — 지금은 착장(outfit)만 */
@@ -59,6 +61,17 @@ export function parseCardFromSearch(search: string | null | undefined): boolean 
   try {
     const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
     return params.getAll('src').some((v) => v.trim().toLowerCase() === 'card');
+  } catch {
+    return false;
+  }
+}
+
+/** v3.465: search 에 `src=yt` 가 있는지(순수) — 유튜브 설명 링크(maidol.ai.kr/y/{id}) 진입 */
+export function parseYoutubeFromSearch(search: string | null | undefined): boolean {
+  if (!search) return false;
+  try {
+    const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+    return params.getAll('src').some((v) => v.trim().toLowerCase() === 'yt');
   } catch {
     return false;
   }
@@ -176,7 +189,7 @@ export function peekPendingTrackLink(): PendingTrackLink | null {
   return pending;
 }
 
-function setPending(id: string, src: TrackLinkSrc, shareId: string = '', now: number = Date.now(), view: TrackLinkView | '' = '', card = false): boolean {
+function setPending(id: string, src: TrackLinkSrc, shareId: string = '', now: number = Date.now(), view: TrackLinkView | '' = '', card = false, youtube = false): boolean {
   if (!id) return false;
   if (lastCaptured && lastCaptured.id === id && now - lastCaptured.at < TRACK_LINK_DEDUPE_MS) {
     // v3.237: 중복 수신 중 뒤늦게 공유 ID 가 온 경우(같은 곡·아직 미소비)만 보강
@@ -188,7 +201,8 @@ function setPending(id: string, src: TrackLinkSrc, shareId: string = '', now: nu
   pending = shareId ? { id, src, shareId } : { id, src };
   if (view) pending.view = view;
   if (card) { pending.card = true; cardEntry = true; }
-  console.info('[TrackLink] captured', { id, src, s: shareId || null, view: view || null, card });
+  if (youtube) { pending.youtube = true; cardEntry = true; } // v3.465 첫 방문 안내 생략(명함과 같게)
+  console.info('[TrackLink] captured', { id, src, s: shareId || null, view: view || null, card, youtube });
   return true;
 }
 
@@ -198,7 +212,7 @@ export function captureWebTrackLink(): string {
     if (Platform.OS !== 'web' || typeof window === 'undefined') return '';
     const search = window.location.search;
     const id = parseTrackIdFromSearch(search);
-    if (id) setPending(id, 'web', parseShareIdFromSearch(search), Date.now(), parseViewFromSearch(search), parseCardFromSearch(search));
+    if (id) setPending(id, 'web', parseShareIdFromSearch(search), Date.now(), parseViewFromSearch(search), parseCardFromSearch(search), parseYoutubeFromSearch(search));
     return id;
   } catch (err: any) {
     console.error('[TrackLink] web capture 실패', { message: err?.message });
@@ -296,6 +310,7 @@ export async function consumePendingTrackLink(deps: ConsumeDeps): Promise<Consum
     const params: any = link.shareId ? { track: qt, via: 'share', shareId: link.shareId } : { track: qt, via: 'share' };
     if (link.view === 'outfit') params.openOutfit = true; // v3.386 착장 탭으로 상세 열기
     if (link.card) params.fromCard = true; // v3.418 명함 QR
+    if (link.youtube) params.fromYoutube = true; // v3.465 유튜브 설명 링크
     deps.navigate('Player', params);
     console.info('[TrackLink] consumed', { id: link.id, src: link.src, s: link.shareId || null, view: link.view || null, card: !!link.card, from: route, queueLen: q.length });
     emitShareLinkOpen(link);
