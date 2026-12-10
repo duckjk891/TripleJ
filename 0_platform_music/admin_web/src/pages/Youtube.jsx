@@ -45,6 +45,58 @@ const HEAD = (
   </>
 );
 
+// v3.468 들어온 뒤 어떻게 됐나 — 기기 1대 = 1명, 넷 중 하나(앱으로 이어짐 > 웹에서 계속 > 스토어만 > 한 번 듣고 끝)
+const KINDS = [
+  ['app', '앱으로 이어짐', '같은 계정이 휴대폰 앱에서도 쓰임'],
+  ['web_continue', '웹에서 계속', '다른 날 다시 왔거나 웹에서 로그인'],
+  ['store_only', '스토어로만 이동', '설치 버튼은 눌렀지만 그 뒤 확인 안 됨'],
+  ['once', '한 번 듣고 끝', ''],
+];
+
+function Journey({ j }) {
+  if (!j) return <div className="card"><p className="cell-sub">들어온 뒤 행동을 불러오지 못했습니다.</p></div>;
+  const t = j.totals;
+  return (
+    <div className="card">
+      <h3 className="section-title">들어온 뒤 어떻게 됐나 (기기 {t.visitors}대)</h3>
+      <div className="stats-grid">
+        {KINDS.map(([k, label, sub]) => (
+          <div key={k} className="stat-card">
+            <span className="stat-label">{label}</span>
+            <span className="stat-value">{t[k]}<span className="cell-sub"> ({pct(t[k], t.visitors)})</span></span>
+            {sub && <span className="cell-sub">{sub}</span>}
+          </div>
+        ))}
+      </div>
+      <p className="cell-sub">
+        로그인 {t.signed_in}대 (새로 가입 {t.new_signup} · 원래 회원 {t.existing_user}) · 다른 날 다시 옴 {t.returned} · 곡 만듦 {t.made_song}
+        {' '}· 기기: 안드로이드 {t.dev_android} · 아이폰 {t.dev_ios} · PC {t.dev_desktop} · 모름 {t.dev_unknown}
+      </p>
+      <div className="table-wrap">
+        <table>
+          <thead><tr><th>처음 들어온 곡</th><th>기기</th>{KINDS.map(([k, label]) => <th key={k}>{label}</th>)}<th>새로 가입</th><th>곡 만듦</th></tr></thead>
+          <tbody>
+            {j.tracks.map((r) => (
+              <tr key={r.track_id || '-'}>
+                <TrackCell r={r} />
+                <td className="cell-main">{r.visitors}</td>
+                {KINDS.map(([k]) => <td key={k}>{r[k]}</td>)}
+                <td>{r.new_signup}</td>
+                <td>{r.made_song}</td>
+              </tr>
+            ))}
+            {j.tracks.length === 0 && <tr><td colSpan={8} className="td-empty">기간 내 유튜브 링크 방문이 없습니다</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <p className="cell-sub">
+        앱 사용은 웹과 앱에서 같은 계정으로 로그인했을 때만 이어서 확인됩니다. 앱을 깔고 아직 로그인하지 않았다면 '스토어로만 이동'에 남습니다.
+        안드로이드 설치 수 자체는 Play Console › 획득 보고서에서 유입 경로(utm_source=youtube, 캠페인=곡 ID)로 따로 볼 수 있습니다. 기기 종류는 12-10 이후 방문부터 잡힙니다.
+      </p>
+    </div>
+  );
+}
+
 export default function YoutubePage() {
   const [days, setDays] = useState(30);
   const [data, setData] = useState(null);
@@ -77,6 +129,8 @@ export default function YoutubePage() {
             <div className="stat-card"><span className="stat-label">스토어 클릭</span><span className="stat-value">{t.store_clicks}</span><span className="cell-sub">안드 {t.store_android} · 아이폰 {t.store_ios}</span></div>
             <div className="stat-card"><span className="stat-label">방문 기기 중 클릭</span><span className="stat-value">{pct(t.clickers, t.visitors)}</span><span className="cell-sub">{t.clickers}대</span></div>
           </div>
+
+          <Journey j={data.journey} />
 
           <div className="card">
             <h3 className="section-title">곡(영상)별</h3>
