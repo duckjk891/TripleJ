@@ -9,7 +9,7 @@ const YT_VIDEO_BY_TITLE = {
   '이제 내 차례야': 'y8pxzeUA1pQ',
   '다가오지마': 'B-o3j2u0qoY',
   '더 나오려는 것을 막는 것일뿐': 'hNRLuzVT1w8',
-  '다 줄게': '4iK3-Omd0Ro',
+  '다 줄게': '4iK3-OmdORo',
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
