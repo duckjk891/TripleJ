@@ -1,0 +1,118 @@
+import { useState, useEffect } from 'react';
+import { getYoutubeVisits } from '../api';
+
+// v3.466 유튜브 유입 — 유튜브 영상 설명 링크(maidol.ai.kr/y/곡ID)로 웹앱에 들어온 방문(대표 12-10)
+//  방문 → (휴대폰) 5초 들은 뒤 앱 설치 팝업 → 스토어 클릭. 곡별 합계 + 날짜·곡별.
+const DAYS_OPTS = [7, 30, 90];
+// 곡 제목 → 채널 가로 영상(전체 곡 재생) — 새 영상을 올리면 여기에 추가
+const YT_VIDEO_BY_TITLE = {
+  '이제 내 차례야': 'y8pxzeUA1pQ',
+  '다가오지마': 'B-o3j2u0qoY',
+  '더 나오려는 것을 막는 것일뿐': 'hNRLuzVT1w8',
+  '다 줄게': '4iK3-Omd0Ro',
+};
+
+const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
+
+function TrackCell({ r }) {
+  const vid = r.title ? YT_VIDEO_BY_TITLE[r.title] : null;
+  return (
+    <td>
+      <div className="cell-main">{r.title || (r.track_id ? '(삭제·비공개 곡)' : '(곡 정보 없음)')}</div>
+      <div className="cell-sub">
+        {r.artist || ''}
+        {vid && <> · <a href={`https://youtu.be/${vid}`} target="_blank" rel="noreferrer">유튜브 영상</a></>}
+      </div>
+    </td>
+  );
+}
+
+function Nums({ r }) {
+  return (
+    <>
+      <td className="cell-main">{r.visits}</td>
+      <td>{r.visitors}</td>
+      <td>{r.popups_auto}<span className="cell-sub"> / {r.popups}</span></td>
+      <td className="cell-main">{r.store_clicks}<span className="cell-sub"> (안드 {r.store_android} · 아이폰 {r.store_ios})</span></td>
+      <td>{pct(r.clickers, r.visitors)}</td>
+    </>
+  );
+}
+
+const HEAD = (
+  <>
+    <th>방문</th><th>방문 기기</th><th>5초 팝업 / 전체 팝업</th><th>스토어 클릭</th><th>클릭 비율</th>
+  </>
+);
+
+export default function YoutubePage() {
+  const [days, setDays] = useState(30);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    setData(null);
+    setError('');
+    getYoutubeVisits(days).then((r) => setData(r.data)).catch(() => setError('유튜브 유입 데이터를 불러오지 못했습니다.'));
+  }, [days]);
+
+  const t = data?.totals;
+
+  return (
+    <div>
+      <h2 className="page-title">유튜브 유입</h2>
+      <div className="filters">
+        <div className="filter-group">
+          {DAYS_OPTS.map((d) => (
+            <button key={d} className={`filter-btn ${days === d ? 'active' : ''}`} onClick={() => setDays(d)}>최근 {d}일</button>
+          ))}
+        </div>
+      </div>
+      {error && <p className="error-msg">{error}</p>}
+      {!data ? (!error && <p className="loading">로딩 중…</p>) : (
+        <>
+          <div className="stats-grid">
+            <div className="stat-card"><span className="stat-label">방문 (최근 {days}일)</span><span className="stat-value">{t.visits}</span><span className="cell-sub">기기 {t.visitors}대</span></div>
+            <div className="stat-card"><span className="stat-label">5초 들은 뒤 설치 팝업</span><span className="stat-value">{t.popups_auto}</span><span className="cell-sub">버튼 포함 전체 {t.popups}</span></div>
+            <div className="stat-card"><span className="stat-label">스토어 클릭</span><span className="stat-value">{t.store_clicks}</span><span className="cell-sub">안드 {t.store_android} · 아이폰 {t.store_ios}</span></div>
+            <div className="stat-card"><span className="stat-label">방문 기기 중 클릭</span><span className="stat-value">{pct(t.clickers, t.visitors)}</span><span className="cell-sub">{t.clickers}대</span></div>
+          </div>
+
+          <div className="card">
+            <h3 className="section-title">곡(영상)별</h3>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>곡</th>{HEAD}</tr></thead>
+                <tbody>
+                  {data.tracks.map((r) => (
+                    <tr key={r.track_id || '-'}><TrackCell r={r} /><Nums r={r} /></tr>
+                  ))}
+                  {data.tracks.length === 0 && <tr><td colSpan={6} className="td-empty">기간 내 유튜브 링크 방문이 없습니다</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="card">
+            <h3 className="section-title">날짜별</h3>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>날짜</th><th>곡</th>{HEAD}</tr></thead>
+                <tbody>
+                  {data.daily.map((r) => (
+                    <tr key={`${r.date}-${r.track_id || '-'}`}><td className="nowrap">{r.date}</td><TrackCell r={r} /><Nums r={r} /></tr>
+                  ))}
+                  {data.daily.length === 0 && <tr><td colSpan={7} className="td-empty">기간 내 유튜브 링크 방문이 없습니다</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <p className="cell-sub" style={{ marginBottom: 20 }}>
+            유튜브 설명 링크(maidol.ai.kr/y/곡ID)로 들어온 웹 방문만 셉니다. 설치 팝업·스토어 클릭은 휴대폰 웹에서만 생깁니다(PC 방문은 방문만).
+            날짜는 한국 시간, 기기 수는 같은 휴대폰·브라우저를 1대로 셉니다. 12-10 이전 방문과 옛 링크(maidol.ai.kr/c/…)는 명함 QR 과 구분되지 않아 빠집니다.
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
