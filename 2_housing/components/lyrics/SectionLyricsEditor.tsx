@@ -49,6 +49,8 @@ export interface SectionLyricsEditorProps {
   /** 폴백/전체 직접 편집용 단일 TextInput 스타일(화면 기존 스타일 유지) */
   inputStyle?: StyleProp<TextStyle>;
   placeholder?: string;
+  /** v3.464 [LyricsFullEdit]: 주면 [전체 편집] 탭이 칸 안 단일 입력 대신 화면의 전체 화면 편집기를 연다 */
+  onOpenFullEdit?: () => void;
 }
 
 const PRE_ID = 'pre';
@@ -75,6 +77,7 @@ export default function SectionLyricsEditor({
   onRequestScroll,
   inputStyle,
   placeholder = '가사를 입력하세요',
+  onOpenFullEdit,
 }: SectionLyricsEditorProps) {
   const parsed = useMemo(() => parseLyricsSections(value || ''), [value]);
   const { preamble, sections } = parsed;
@@ -365,7 +368,10 @@ export default function SectionLyricsEditor({
               읽기 전용일 때만 '전체 보기'(최종 확인). 구성별 ↔ 전체 전환은 같은 value 왕복(utils/lyricsSections 불변식). */}
           <TouchableOpacity
             style={[styles.tab, effectiveMode !== 'sections' && styles.tabActive]}
-            onPress={() => switchMode(editable ? 'raw' : 'preview')}
+            onPress={() => {
+              if (editable && onOpenFullEdit) { onOpenFullEdit(); return; }
+              switchMode(editable ? 'raw' : 'preview');
+            }}
             accessibilityRole="tab"
             accessibilityState={{ selected: effectiveMode !== 'sections' }}
           >

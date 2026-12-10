@@ -34,7 +34,9 @@ import { colors } from '../theme/colors';
 import { openLoginModal } from '../utils/loginModal';
 import { GUEST_TEXT, isGuestNow, isGuestTrialUsed, isGuestComposeUsed } from '../utils/guestTrial';
 // v3.281 [SectionLyrics]: 가사 수정 = 곡 구성별(벌스·후렴·브릿지) 아코디언 편집 + 전체 보기/직접 편집 탈출구
-import SectionLyricsEditor from '../components/lyrics/SectionLyricsEditor';
+import LyricsFullEditor from '../components/lyrics/LyricsFullEditor'; // v3.464 [LyricsFullEdit]
+import { useLyricsEditDraftStore } from '../stores/lyricsEditDraftStore';
+import { shouldRestoreDraft } from '../utils/lyricsFullEdit';
 import ResultActionBar, { ResultSecondaryButton, resultBarStyles } from '../components/ResultActionBar';
 import KeyboardAvoid from '../components/KeyboardAvoid'; // v3.391 [KeyboardCtl] 갤럭시 키보드 가림 — keyboard-controller 통일
 
@@ -48,20 +50,17 @@ export default function LyricsResultScreen({ navigation }: Props) {
   const hasMiniPlayer = !!usePlayerStore((s) => s.track);
   const musicStore = useMusicStore();
   const [isEditingTitle, setIsEditingTitle] = useState(false);
-  const [isEditingLyrics, setIsEditingLyrics] = useState(false);
+  // v3.464 [LyricsFullEdit]: [수정] = 전체 화면 편집(지유 12-07 — 칸 안 편집은 저장 버튼까지 못 가고 나가면 사라짐).
+  // 지난번 고치다 만 보관본이 있으면 들어오자마자 이어서 연다.
+  const [fullEditOpen, setFullEditOpen] = useState(() =>
+    shouldRestoreDraft(useLyricsEditDraftStore.getState().draft, 'lyricsResult', store.generatedLyrics || ''),
+  );
   const [editedTitle, setEditedTitle] = useState(store.generatedTitle || '');
   const [editedLyrics, setEditedLyrics] = useState(store.generatedLyrics);
 
   const hasError = !!store.error;
   const hasLyrics = editedLyrics.trim().length > 0;
-  // v3.281 [SectionLyrics]: 구성별 편집기 카드 → 페이지 스크롤(레이아웃 좌표 합산: 섹션 y + 편집기 y + 카드 y)
   const pageScrollRef = useRef<ScrollView>(null);
-  const lyricsSectionYRef = useRef(0);
-  const lyricsEditorYRef = useRef(0);
-  const scrollToLyricsEditorY = (y: number) => {
-    const target = lyricsSectionYRef.current + lyricsEditorYRef.current + y - 12;
-    pageScrollRef.current?.scrollTo({ y: Math.max(0, target), animated: true });
-  };
   // 동일 내용 연속 저장 가드 (중복 저장 자체는 허용)
   const lastSavedSignatureRef = useRef<string | null>(null);
 
@@ -278,6 +277,27 @@ export default function LyricsResultScreen({ navigation }: Props) {
     await confirmThenRegenerate('button');
   };
 
+  if (fullEditOpen) {
+    return (
+      <KeyboardAvoid style={styles.container}>
+        <LyricsFullEditor
+          value={editedLyrics}
+          draftKey="lyricsResult"
+          onCancel={() => setFullEditOpen(false)}
+          onSave={(text) => {
+            setEditedLyrics(text);
+            setFullEditOpen(false);
+            // v3.200: 편집 저장 = 가사 버전 커밋 시점(§7.4) — 수정 없으면 서비스가 중복 제거
+            commitLyricsVersion('user_edit', text)
+              .catch((err: any) => {
+                console.error('[CreationLog] 가사 수정본 커밋 실패(진행 무영향):', err?.message);
+              });
+          }}
+        />
+      </KeyboardAvoid>
+    );
+  }
+
   return (
     <KeyboardAvoid style={styles.container}>
       <ScrollView
@@ -348,44 +368,19 @@ export default function LyricsResultScreen({ navigation }: Props) {
         </View>
 
         {/* Lyrics display */}
-        <View
-          style={styles.lyricsSection}
-          onLayout={(e) => { lyricsSectionYRef.current = e.nativeEvent.layout.y; }}
-        >
+        <View style={styles.lyricsSection}>
           <View style={styles.lyricsTitleRow}>
             <AppText style={styles.sectionTitle}>생성된 가사</AppText>
-            <TouchableOpacity
-              onPress={() => {
-                // v3.200: '완료'(에디터 닫기) = 가사 버전 커밋 시점(§7.4) — 수정 없으면 서비스가 중복 제거
-                if (isEditingLyrics) {
-                  commitLyricsVersion('user_edit', editedLyrics)
-                    .catch((err: any) => {
-                      console.error('[CreationLog] 가사 수정본 커밋 실패(진행 무영향):', err?.message);
-                    });
-                }
-                setIsEditingLyrics(!isEditingLyrics);
-              }}
-            >
-              <AppText style={styles.editButton}>{isEditingLyrics ? '완료' : '수정'}</AppText>
+            <TouchableOpacity onPress={() => setFullEditOpen(true)} accessibilityLabel="가사 수정">
+              <AppText style={styles.editButton}>수정</AppText>
             </TouchableOpacity>
           </View>
 
-          {isEditingLyrics ? (
-            <View onLayout={(e) => { lyricsEditorYRef.current = e.nativeEvent.layout.y; }}>
-              <SectionLyricsEditor
-                value={editedLyrics}
-                onChange={setEditedLyrics}
-                onRequestScroll={scrollToLyricsEditorY}
-                inputStyle={styles.lyricsInputEditing}
-              />
-            </View>
-          ) : (
-            <View style={styles.lyricsBox}>
-              <AppText style={styles.lyricsText} selectable={isGuest}>
-                {hasLyrics ? cleanLyricsForDisplay(editedLyrics) : '가사가 없습니다.'}
-              </AppText>
-            </View>
-          )}
+          <View style={styles.lyricsBox}>
+            <AppText style={styles.lyricsText} selectable={isGuest}>
+              {hasLyrics ? cleanLyricsForDisplay(editedLyrics) : '가사가 없습니다.'}
+            </AppText>
+          </View>
         </View>
 
         {/* v3.290 [ResultBar]: 보조 [다시 생성하기][보관함에 저장] + 하단 [‹ 이전 | 저장하고 작곡하러 가기] */}
