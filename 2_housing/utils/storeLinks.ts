@@ -22,10 +22,25 @@ export function webMobileOs(): 'android' | 'ios' | null {
   return null;
 }
 
+/**
+ * v3.468 어디서 와서 설치했는지 Play 에 남기는 표시(UTM). Play Console > 획득 보고서에서 utm_source·utm_campaign 별 설치 수로 보임.
+ *   utm_campaign = 곡 ID. 아이폰 App Store 는 공급자 토큰(pt) 없이는 캠페인 표시가 안 돼서 종전 주소 그대로.
+ */
+export type StoreCampaign = { source: 'youtube' | 'card'; trackId?: string };
+export function playStoreUrlFor(c?: StoreCampaign): string {
+  if (!c) return PLAY_STORE_URL;
+  const ref = `utm_source=${c.source}&utm_medium=${c.source === 'youtube' ? 'video_link' : 'qr'}`
+    + (c.trackId ? `&utm_campaign=${encodeURIComponent(c.trackId)}` : '');
+  return `${PLAY_STORE_URL}&referrer=${encodeURIComponent(ref)}`;
+}
+export function androidIntentUrlFor(c?: StoreCampaign): string {
+  return `intent://#Intent;scheme=aidol;package=com.maidol.app;S.browser_fallback_url=${encodeURIComponent(playStoreUrlFor(c))};end`;
+}
+
 /** 웹 휴대폰이면 스토어(안드로이드는 앱 실행 우선)로 보내고 true. 그 외 false(호출측이 종전 동작) */
-export function openAppStoreFromWeb(): boolean {
+export function openAppStoreFromWeb(campaign?: StoreCampaign): boolean {
   const os = webMobileOs();
   if (!os || typeof window === 'undefined') return false;
-  window.location.href = os === 'android' ? ANDROID_APP_INTENT_URL : APP_STORE_URL;
+  window.location.href = os === 'android' ? androidIntentUrlFor(campaign) : APP_STORE_URL;
   return true;
 }

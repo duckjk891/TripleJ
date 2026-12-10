@@ -2094,7 +2094,8 @@ function showCardInstallPopup(reason: 'cta' | 'auto', trackId: string, card: boo
           if (card) props.card = true; // v3.465: 유튜브 진입은 card 표시 없이(명함 집계와 섞이지 않게)
           if (youtube) props.youtube = true; // v3.466 유튜브 스토어 클릭
           trackEvent('share_cta_tap', props, { flush: true }); } catch {}
-          openAppStoreFromWeb();
+          // v3.468 Play 설치 출처 표시(유튜브/명함 + 곡 ID)
+          openAppStoreFromWeb(youtube || card ? { source: youtube ? 'youtube' : 'card', trackId } : undefined);
         },
       },
     ],
