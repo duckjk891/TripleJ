@@ -27,7 +27,8 @@ const IGNORED_SCREENS = new Set(['Splash']);
 
 /** v3.237: 커스텀 이벤트(공유 측정 — 서버 analytics.py EVENT_TYPES 확장분). 구서버는 조용히 버린다. */
 export type CustomEventType = 'share_compose_open' | 'share_sent' | 'share_link_open' | 'share_cta_tap'
-  | 'auth_fail'; // v3.420 로그인 전 소셜 로그인 실패 단계(서버 analytics.py AUTH_EVENT_TYPES — 단계·코드만)
+  | 'auth_fail' // v3.420 로그인 전 소셜 로그인 실패 단계(서버 analytics.py AUTH_EVENT_TYPES — 단계·코드만)
+  | 'install_popup'; // v3.466 웹 휴대폰 앱 설치 팝업이 뜬 순간(유튜브·명함 진입, 관리자 '유튜브 유입')
 /** 이벤트 속성 — 원시값만(서버가 허용 키만 정제 저장). 본문·받는 사람 이름 등 사용자 텍스트는 넣지 말 것. */
 export type AnalyticsProps = Record<string, string | number | boolean>;
 
@@ -37,7 +38,7 @@ type AnalyticsEvent =
   | { type: CustomEventType; session_id: string; ts: string; props: AnalyticsProps };
 
 const CUSTOM_EVENT_TYPES: ReadonlySet<string> = new Set<CustomEventType>([
-  'share_compose_open', 'share_sent', 'share_link_open', 'share_cta_tap', 'auth_fail',
+  'share_compose_open', 'share_sent', 'share_link_open', 'share_cta_tap', 'auth_fail', 'install_popup',
 ]);
 const MAX_PROPS = 16;
 
@@ -114,6 +115,7 @@ async function _flush(): Promise<void> {
     try { token = useAuthStore.getState().token; } catch { token = null; }
     const res = await fetch(`${BACKEND_BASE_URL}/api/analytics/events`, {
       method: 'POST',
+      keepalive: true, // v3.466 웹: 스토어로 넘어가며 페이지가 닫혀도 마지막 이벤트(스토어 클릭)가 전송되게
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),

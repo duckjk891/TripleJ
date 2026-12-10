@@ -2075,6 +2075,13 @@ let cardInstallAutoShown = false;
 
 function showCardInstallPopup(reason: 'cta' | 'auto', trackId: string, card: boolean, youtube: boolean): void {
   console.info('[CardQR] 설치 팝업', { reason, id: trackId, card, youtube });
+  // v3.466 측정: 팝업이 뜬 순간 1건(auto = 들은 뒤 자동, cta = 버튼) — 관리자 '유튜브 유입'
+  try {
+    const shown: Record<string, string | number | boolean> = { track_id: trackId, reason, logged_in: !!useAuthStore.getState().user };
+    if (card) shown.card = true;
+    if (youtube) shown.youtube = true;
+    trackEvent('install_popup', shown, { flush: true });
+  } catch {}
   showAlert(
     '앱에서 내 노래 만들기',
     'MAIDOL 앱을 받으면 내 이야기로 노래를 만들 수 있어요. 무료예요.',
@@ -2086,7 +2093,8 @@ function showCardInstallPopup(reason: 'cta' | 'auto', trackId: string, card: boo
           // 측정: 설치 버튼을 누른 때만 share_cta_tap 1건(dest=store_android|store_ios) — 개인정보 없음
           try { const props: Record<string, string | number | boolean> = { dest: `store_${webMobileOs()}`, track_id: trackId, logged_in: !!useAuthStore.getState().user };
           if (card) props.card = true; // v3.465: 유튜브 진입은 card 표시 없이(명함 집계와 섞이지 않게)
-          trackEvent('share_cta_tap', props); } catch {}
+          if (youtube) props.youtube = true; // v3.466 유튜브 스토어 클릭
+          trackEvent('share_cta_tap', props, { flush: true }); } catch {}
           openAppStoreFromWeb();
         },
       },

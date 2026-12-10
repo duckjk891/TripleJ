@@ -340,7 +340,9 @@ function emitShareLinkOpen(link: PendingTrackLink): void {
     // props = PLAN 고정 형식 키만(track_id 24hex · share_id 8 base36 · logged_in bool) — 자유 문자열 0
     const props: Record<string, string | number | boolean> = { track_id: link.id, logged_in: loggedIn };
     if (link.shareId) props.share_id = link.shareId;
-    trackEvent('share_link_open', props);
+    if (link.card) props.card = true; // v3.466 진입 경로 표시(명함)
+    if (link.youtube) props.youtube = true; // v3.466 유튜브 설명 링크 — 관리자 '유튜브 유입'
+    trackEvent('share_link_open', props, link.youtube ? { flush: true } : undefined);
     if (__DEV__) console.info('[TrackLink] event share_link_open', { id: link.id, s: link.shareId || null, loggedIn });
   } catch (err: any) {
     console.error('[TrackLink] share_link_open 기록 실패', { message: err?.message });
