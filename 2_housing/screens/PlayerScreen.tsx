@@ -315,7 +315,7 @@ export default function PlayerScreen({ route, navigation }: any) {
   const shareCtaLabel = fromCard || fromYoutube ? '내 이야기로 노래 만들기' : '나도 이런 곡 만들기';
   // v3.418c: 명함 QR(휴대폰 웹) — 재생 화면 15초 뒤 설치 팝업 1회. 다른 곡으로 넘어가 CTA 가 사라지면 취소
   // v3.465: 유튜브 진입 = 실제로 5초 들은 뒤(재생 중일 때만 시계가 감, 멈추면 취소·다시 재생하면 새로 5초)
-  const installNeedsPlaying = fromYoutube;
+  const installNeedsPlaying = fromYoutube || fromCard; // v3.467: 명함도 유튜브처럼 실제로 5초 들은 뒤
   useEffect(() => {
     if (!cardStoreOs || !showShareCta || cardInstallAutoShown) return;
     if (installNeedsPlaying && !isPlaying) return;
@@ -323,7 +323,7 @@ export default function PlayerScreen({ route, navigation }: any) {
       if (cardInstallAutoShown) return;
       cardInstallAutoShown = true;
       showCardInstallPopup('auto', shareRouteTrackId, fromCard, fromYoutube);
-    }, fromYoutube ? YOUTUBE_INSTALL_AUTO_MS : CARD_INSTALL_AUTO_MS);
+    }, INSTALL_AUTO_MS);
     return () => clearTimeout(t);
   }, [cardStoreOs, showShareCta, shareRouteTrackId, installNeedsPlaying, isPlaying, fromCard, fromYoutube]);
   const handleShareCta = () => {
@@ -2067,10 +2067,9 @@ export default function PlayerScreen({ route, navigation }: any) {
 
 // v3.237 B: 공유 CTA 행 세로 예약분 = styles.shareCta height(32) + marginTop(8)
 const SHARE_CTA_RESERVE = 40;
-// v3.418c [CardQR] 명함 QR 로 온 휴대폰 방문자 — 재생 화면 도착 15초 뒤 설치 팝업 1회(페이지당, 대표 10-29 15초)
-const CARD_INSTALL_AUTO_MS = 15000;
 // v3.465 [YouTubeLink] 유튜브 설명 링크로 온 휴대폰 방문자 — 5초 들은 뒤 설치 팝업 1회(대표 12-09 "5초 정도 들으면")
-const YOUTUBE_INSTALL_AUTO_MS = 5000;
+// v3.467 명함 QR 도 같은 규칙(대표 12-10, 종전 v3.418c 는 화면 도착 15초 뒤)
+const INSTALL_AUTO_MS = 5000;
 let cardInstallAutoShown = false;
 
 function showCardInstallPopup(reason: 'cta' | 'auto', trackId: string, card: boolean, youtube: boolean): void {
