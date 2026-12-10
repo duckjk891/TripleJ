@@ -95,6 +95,7 @@ export const getRetention = (days = 30) => API.get('/admin/stats/retention', { p
 export const getScreenAnalytics = (days = 7) => API.get('/admin/stats/screens', { params: { days } });
 export const getAppVersions = (days = 7) => API.get('/admin/stats/app-versions', { params: { days } });
 export const getAcquisition = (days = 30) => API.get('/admin/stats/acquisition', { params: { days } });
+export const getYoutubeVisits = (days = 30) => API.get('/admin/stats/youtube', { params: { days } }); // v3.466 유튜브 유입
 export const getFunnels = (days = 7) => API.get('/admin/stats/funnels', { params: { days } });
 export const getPaths = (days = 7, limit = 30) => API.get('/admin/stats/paths', { params: { days, limit } });
 
@@ -225,3 +226,12 @@ export const getErrorGroups = (days = 7) => API.get('/admin/issues/errors', { pa
 export const getErrorHistory = (fingerprint, params) =>
   API.get(`/admin/issues/errors/${encodeURIComponent(fingerprint)}`, { params });
 export const probeError = (body) => API.post('/admin/issues/probe', body);
+
+// ---- 캐롤 이벤트 (2026-11-24 ~) ----
+export const getCarol = () => API.get('/admin/carol');
+export const setupCarol = (use_existing) => API.post('/admin/carol/setup', { use_existing });
+export const setCarolEnabled = (enabled) => API.post('/admin/carol/enabled', { enabled });
+export const getCarolSubmissions = (status) => API.get('/admin/carol/submissions', { params: { status } });
+export const approveCarol = (id) => API.post(`/admin/carol/submissions/${id}/approve`);
+export const rejectCarol = (id, reason) => API.post(`/admin/carol/submissions/${id}/reject`, { reason });
+export const fetchCarolAudio = (id) => API.get(`/admin/carol/submissions/${id}/audio`, { responseType: 'blob' });
