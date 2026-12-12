@@ -10,7 +10,7 @@ const YT_VIDEO_BY_TITLE = {
   '다가오지마': 'B-o3j2u0qoY',
   '더 나오려는 것을 막는 것일뿐': 'hNRLuzVT1w8',
   '다 줄게': '4iK3-OmdORo',
-  '캪틴큐': '',  // v3.469 가로 영상 올린 뒤 ID 채우기
+  '캪틴큐': 'cji9UguX55E',
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
