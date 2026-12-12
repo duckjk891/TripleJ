@@ -77,6 +77,17 @@ export function parseYoutubeFromSearch(search: string | null | undefined): boole
   }
 }
 
+/** v3.469: search 에 `src=ytc` 가 있는지(순수) — 유튜브 채널 프로필 링크(maidol.ai.kr/yc) 진입 */
+export function parseYoutubeChannelFromSearch(search: string | null | undefined): boolean {
+  if (!search) return false;
+  try {
+    const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+    return params.getAll('src').some((v) => v.trim().toLowerCase() === 'ytc');
+  } catch {
+    return false;
+  }
+}
+
 /** v3.237: 공유 ID — 서버 랜딩 정규식(^[0-9a-z]{8}$)과 동일. 대문자·길이 불일치는 무효(서버도 전달 안 함) */
 export const SHARE_ID_RE = /^[0-9a-z]{8}$/;
 
@@ -213,6 +224,7 @@ export function captureWebTrackLink(): string {
     const search = window.location.search;
     const id = parseTrackIdFromSearch(search);
     if (id) setPending(id, 'web', parseShareIdFromSearch(search), Date.now(), parseViewFromSearch(search), parseCardFromSearch(search), parseYoutubeFromSearch(search));
+    else if (parseYoutubeChannelFromSearch(search)) emitYoutubeChannelOpen(); // v3.469 채널 프로필 링크 — 곡 없이 방문 1건
     return id;
   } catch (err: any) {
     console.error('[TrackLink] web capture 실패', { message: err?.message });
@@ -346,6 +358,15 @@ function emitShareLinkOpen(link: PendingTrackLink): void {
     if (__DEV__) console.info('[TrackLink] event share_link_open', { id: link.id, s: link.shareId || null, loggedIn });
   } catch (err: any) {
     console.error('[TrackLink] share_link_open 기록 실패', { message: err?.message });
+  }
+}
+
+/** v3.469 유튜브 채널 프로필 링크 방문 — share_link_open(youtube, track_id 없음). 관리자 '유튜브 유입'에 '채널 프로필 링크' 줄로 집계 */
+function emitYoutubeChannelOpen(): void {
+  try {
+    trackEvent('share_link_open', { youtube: true, logged_in: false }, { flush: true });
+  } catch (err: any) {
+    console.error('[TrackLink] 채널 링크 기록 실패', { message: err?.message });
   }
 }
 
