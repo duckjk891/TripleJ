@@ -10,6 +10,7 @@ const YT_VIDEO_BY_TITLE = {
   '다가오지마': 'B-o3j2u0qoY',
   '더 나오려는 것을 막는 것일뿐': 'hNRLuzVT1w8',
   '다 줄게': '4iK3-OmdORo',
+  '캪틴큐': '',  // v3.469 가로 영상 올린 뒤 ID 채우기
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
@@ -18,7 +19,7 @@ function TrackCell({ r }) {
   const vid = r.title ? YT_VIDEO_BY_TITLE[r.title] : null;
   return (
     <td>
-      <div className="cell-main">{r.title || (r.track_id ? '(삭제·비공개 곡)' : '(곡 정보 없음)')}</div>
+      <div className="cell-main">{r.title || (r.track_id ? '(삭제·비공개 곡)' : '채널 프로필 링크')}</div>
       <div className="cell-sub">
         {r.artist || ''}
         {vid && <> · <a href={`https://youtu.be/${vid}`} target="_blank" rel="noreferrer">유튜브 영상</a></>}
@@ -162,7 +163,7 @@ export default function YoutubePage() {
             </div>
           </div>
           <p className="cell-sub" style={{ marginBottom: 20 }}>
-            유튜브 설명 링크(maidol.ai.kr/y/곡ID)로 들어온 웹 방문만 셉니다. 설치 팝업·스토어 클릭은 휴대폰 웹에서만 생깁니다(PC 방문은 방문만).
+            유튜브 설명 링크(maidol.ai.kr/y/곡ID)와 채널 프로필 링크(maidol.ai.kr/yc, 12-12부터)로 들어온 웹 방문만 셉니다. 설치 팝업·스토어 클릭은 휴대폰 웹에서만 생깁니다(PC 방문은 방문만).
             날짜는 한국 시간, 기기 수는 같은 휴대폰·브라우저를 1대로 셉니다. 12-10 이전 방문과 옛 링크(maidol.ai.kr/c/…)는 명함 QR 과 구분되지 않아 빠집니다.
           </p>
         </>
