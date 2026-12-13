@@ -11,6 +11,8 @@ const YT_VIDEO_BY_TITLE = {
   '더 나오려는 것을 막는 것일뿐': 'hNRLuzVT1w8',
   '다 줄게': '4iK3-OmdORo',
   '캪틴큐': 'cji9UguX55E',
+  '착각 착각 마': '_hHeTQcHYd8',
+  '똑같이': 'an4xC3SWtEk',
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
