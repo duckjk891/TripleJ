@@ -111,16 +111,13 @@ const kst = (iso) => {
 };
 
 function Visitors({ j }) {
-  const [showBots, setShowBots] = useState(false);
   if (!j || !j.visitors) return null;
-  const rows = showBots ? j.visitors : j.visitors.filter((v) => !v.bot);
+  const rows = j.visitors.filter((v) => !v.bot);
   return (
     <div className="card">
       <h3 className="section-title">방문자 목록 ({rows.length}명)</h3>
       <p className="cell-sub">
         한 줄 = 기기 1대(사람 1명으로 봄). 로그인하지 않은 사람은 '비회원 · 기기 끝 4자리'로 보이고, 나중에 그 기기에서 가입·로그인하면 계정이 붙습니다.
-        {' '}자동 방문(봇 추정) {j.bots || 0}건은 위 숫자에서 뺐습니다 — 영상을 올린 순간 유튜브가 링크를 검사하며 들어온 기록입니다.
-        {' '}<button className="filter-btn" onClick={() => setShowBots(!showBots)}>{showBots ? '자동 방문 숨기기' : '자동 방문도 보기'}</button>
       </p>
       <div className="table-wrap">
         <table>
@@ -187,6 +184,12 @@ export default function YoutubePage() {
             <div className="stat-card"><span className="stat-label">스토어 클릭</span><span className="stat-value">{t.store_clicks}</span><span className="cell-sub">안드 {t.store_android} · 아이폰 {t.store_ios}</span></div>
             <div className="stat-card"><span className="stat-label">방문 기기 중 클릭</span><span className="stat-value">{pct(t.clickers, t.visitors)}</span><span className="cell-sub">{t.clickers}대</span></div>
           </div>
+          {data.excluded && (
+            <p className="cell-sub" style={{ marginBottom: 12 }}>
+              유튜브 링크 검사 기계 {data.excluded.bot}대 · 내부 시험 {data.excluded.internal}대는 이 화면의 모든 숫자와 목록에서 뺐습니다
+              (영상을 올리는 순간 유튜브·구글이 링크를 열어 보는 방문).
+            </p>
+          )}
 
           <Journey j={data.journey} />
           <Visitors j={data.journey} />
