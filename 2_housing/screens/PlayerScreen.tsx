@@ -34,7 +34,18 @@ import { applyPlaybackAudioMode } from '../services/audioMode';
 import { endPlaySession } from '../services/playRecord';
 import LyricSyncView, { LyricSegment } from '../components/LyricSyncView';
 // v3.157(대표): 비트뷰 토글 제거 — components/BeatTrackView·beatsService는 보존(재도입 대비, 미사용)
-import DraggableQueue from '../components/DraggableQueue';
+import DraggableQueue, { ROW_H as QUEUE_ROW_H } from '../components/DraggableQueue';
+
+// v3.472: 재생목록 시트 — 지금 곡을 2번째 줄에 두는 스크롤 위치·아래 여백
+const QUEUE_VIEW_H = 420;
+function queueScrollYFor(currentIndex: number): number {
+  return Math.max(0, (currentIndex - 1) * QUEUE_ROW_H);
+}
+function queueBottomPadFor(length: number, currentIndex: number): number {
+  if (length * QUEUE_ROW_H <= QUEUE_VIEW_H) return 0; // 한 화면에 다 들어가면 그대로
+  const below = (length - Math.max(0, currentIndex - 1)) * QUEUE_ROW_H; // 맞춘 위치부터 끝까지 높이
+  return Math.max(0, QUEUE_VIEW_H - below);
+}
 import GuestQueueNoticeModal from '../components/GuestQueueNoticeModal';
 import PlaylistPickerSheet from '../components/PlaylistPickerSheet';
 import ReportModal from '../components/ReportModal';
@@ -244,6 +255,10 @@ export default function PlayerScreen({ route, navigation }: any) {
   const [sound, setSound] = useState<Audio.Sound | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [showQueue, setShowQueue] = useState(!!route.params?.openQueue); // 미니플레이어에서 재생목록 바로열기
+  // v3.472: 재생목록을 열면 지금 곡이 늘 2번째 줄에 보이게(바로 앞 곡 1줄 + 지금 곡). 열 때 1회만 맞춤.
+  const queueScrollRef = useRef<ScrollView>(null);
+  const queueAlignedRef = useRef(false);
+  useEffect(() => { if (!showQueue) queueAlignedRef.current = false; }, [showQueue]);
   const [showGuestNotice, setShowGuestNotice] = useState(false); // 비회원 담기 안내 팝업
   const [showPlaylistPicker, setShowPlaylistPicker] = useState(false); // v3.193: 플레이리스트 담기 시트(회원)
   const [showReport, setShowReport] = useState(false);           // 신고 모달
@@ -2025,7 +2040,16 @@ export default function PlayerScreen({ route, navigation }: any) {
             ) : (
               <>
                 <AppText variant="caption" tone="muted" style={{ marginBottom: spacing.sm }}>≡ 손잡이를 잡고 끌어 순서를 바꿀 수 있어요</AppText>
-                <ScrollView style={{ maxHeight: 420 }}>
+                <ScrollView
+                  ref={queueScrollRef}
+                  style={{ maxHeight: QUEUE_VIEW_H }}
+                  onContentSizeChange={() => {
+                    if (queueAlignedRef.current) return;
+                    queueAlignedRef.current = true;
+                    const y = queueScrollYFor(playerStore.currentIndex);
+                    if (y > 0) queueScrollRef.current?.scrollTo({ y, animated: false });
+                  }}
+                >
                   <DraggableQueue
                     data={playerStore.queue}
                     currentIndex={playerStore.currentIndex}
@@ -2033,6 +2057,8 @@ export default function PlayerScreen({ route, navigation }: any) {
                     onPress={(i) => { setShowQueue(false); switchToTrack(i); }}
                     onRemove={(i) => playerStore.removeFromQueue(i)}
                   />
+                  {/* 끝쪽 곡도 2번째 줄까지 올라올 수 있게 아래 여백(목록이 화면보다 길 때만) */}
+                  <View style={{ height: queueBottomPadFor(playerStore.queue.length, playerStore.currentIndex) }} />
                 </ScrollView>
               </>
             )}
