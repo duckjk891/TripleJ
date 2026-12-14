@@ -44,7 +44,7 @@ function Nums({ r }) {
 
 const HEAD = (
   <>
-    <th>방문</th><th>방문 기기</th><th>5초 팝업 / 전체 팝업</th><th>스토어 클릭</th><th>클릭 비율</th>
+    <th>방문</th><th>방문 기기</th><th>자동 팝업 / 전체 팝업</th><th>스토어 클릭</th><th>클릭 비율</th>
   </>
 );
 
@@ -100,6 +100,61 @@ function Journey({ j }) {
   );
 }
 
+// v3.470 방문자 목록 — 기기(사람) 한 줄씩, 대표 12-14 "사용자에 대한 정보"
+const KIND_LABEL = Object.fromEntries(KINDS.map(([k, label]) => [k, label]));
+const DEVICE_LABEL = { android: '안드로이드', ios: '아이폰', desktop: 'PC', unknown: '모름' };
+const kst = (iso) => {
+  const d = new Date(iso);
+  const k = new Date(d.getTime() + 9 * 3600 * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(k.getUTCMonth() + 1)}-${p(k.getUTCDate())} ${p(k.getUTCHours())}:${p(k.getUTCMinutes())}`;
+};
+
+function Visitors({ j }) {
+  const [showBots, setShowBots] = useState(false);
+  if (!j || !j.visitors) return null;
+  const rows = showBots ? j.visitors : j.visitors.filter((v) => !v.bot);
+  return (
+    <div className="card">
+      <h3 className="section-title">방문자 목록 ({rows.length}명)</h3>
+      <p className="cell-sub">
+        한 줄 = 기기 1대(사람 1명으로 봄). 로그인하지 않은 사람은 '비회원 · 기기 끝 4자리'로 보이고, 나중에 그 기기에서 가입·로그인하면 계정이 붙습니다.
+        {' '}자동 방문(봇 추정) {j.bots || 0}건은 위 숫자에서 뺐습니다 — 영상을 올린 순간 유튜브가 링크를 검사하며 들어온 기록입니다.
+        {' '}<button className="filter-btn" onClick={() => setShowBots(!showBots)}>{showBots ? '자동 방문 숨기기' : '자동 방문도 보기'}</button>
+      </p>
+      <div className="table-wrap">
+        <table>
+          <thead><tr><th>처음 들어온 때 (KST)</th><th>곡(영상)</th><th>기기</th><th>누구</th><th>그 뒤</th><th>스토어 클릭</th><th>들어온 날 수</th><th>곡 만듦</th></tr></thead>
+          <tbody>
+            {rows.map((v) => (
+              <tr key={`${v.first_at}-${v.device_tail}-${v.track_id || '-'}`} style={v.bot ? { opacity: 0.5 } : undefined}>
+                <td className="nowrap">{kst(v.first_at)}</td>
+                <td>{v.title || (v.track_id ? '(삭제·비공개 곡)' : '채널 프로필 링크')}</td>
+                <td className="nowrap">{DEVICE_LABEL[v.device] || v.device}</td>
+                <td>
+                  {v.users.length === 0
+                    ? <span className="cell-sub">{v.bot ? '자동 방문(봇 추정)' : '비회원'} · {v.device_tail}</span>
+                    : v.users.map((u) => (
+                      <div key={u.id}>
+                        <span className="cell-main">{u.nickname || '(닉네임 없음)'}</span>
+                        <span className="cell-sub"> {u.new_signup ? '새로 가입' : '원래 회원'}{u.app ? ' · 앱 사용' : ''}</span>
+                      </div>
+                    ))}
+                </td>
+                <td className="nowrap">{KIND_LABEL[v.kind] || v.kind}</td>
+                <td>{v.store ? '눌렀음' : '-'}</td>
+                <td>{v.days}</td>
+                <td>{v.made_song ? '만듦' : '-'}</td>
+              </tr>
+            ))}
+            {rows.length === 0 && <tr><td colSpan={8} className="td-empty">기간 내 방문자가 없습니다</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export default function YoutubePage() {
   const [days, setDays] = useState(30);
   const [data, setData] = useState(null);
@@ -128,12 +183,13 @@ export default function YoutubePage() {
         <>
           <div className="stats-grid">
             <div className="stat-card"><span className="stat-label">방문 (최근 {days}일)</span><span className="stat-value">{t.visits}</span><span className="cell-sub">기기 {t.visitors}대</span></div>
-            <div className="stat-card"><span className="stat-label">5초 들은 뒤 설치 팝업</span><span className="stat-value">{t.popups_auto}</span><span className="cell-sub">버튼 포함 전체 {t.popups}</span></div>
+            <div className="stat-card"><span className="stat-label">자동 설치 팝업</span><span className="stat-value">{t.popups_auto}</span><span className="cell-sub">버튼 포함 전체 {t.popups}</span></div>
             <div className="stat-card"><span className="stat-label">스토어 클릭</span><span className="stat-value">{t.store_clicks}</span><span className="cell-sub">안드 {t.store_android} · 아이폰 {t.store_ios}</span></div>
             <div className="stat-card"><span className="stat-label">방문 기기 중 클릭</span><span className="stat-value">{pct(t.clickers, t.visitors)}</span><span className="cell-sub">{t.clickers}대</span></div>
           </div>
 
           <Journey j={data.journey} />
+          <Visitors j={data.journey} />
 
           <div className="card">
             <h3 className="section-title">곡(영상)별</h3>
