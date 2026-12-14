@@ -15,6 +15,7 @@ import {
   Share,
   useWindowDimensions,
   AppState,
+  Switch,
 } from 'react-native';
 import AppModal from '../components/AppModal'; // v3.400 iOS 창 겹침·팝업 무반응 방지
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -367,6 +368,28 @@ export default function PlayerScreen({ route, navigation }: any) {
 
   // 본인 곡이면 신고 버튼을 숨긴다 (MAIDOL 규칙과 동일)
   const isMyTrack = !!user && !!track?.uploader_id && String(track.uploader_id) === String(user.id);
+
+  // v3.473 [StoryPrivate] 제작 노트 '이야기' 나만 보기(오리쟁이 12-12 제안, 대표 12-14 — 플레이어·곡 관리 둘 다).
+  // 서버가 남에게는 이야기를 빼고 보내므로, 여기서는 주인 스위치와 남에게 보일 안내만 그린다.
+  const storyPrivate = !!(track as any)?.story_private;
+  const [storyBusy, setStoryBusy] = useState(false);
+  const toggleStoryPrivate = async (next: boolean) => {
+    if (!track?.id || storyBusy) return;
+    setStoryBusy(true);
+    console.info('[StoryPrivate] toggle', { trackId: String(track.id), next });
+    try {
+      const res = await api.put(`/tracks/${track.id}`, { story_private: next });
+      const saved = res?.data || {};
+      setFullTrack((prev) => (prev ? ({ ...prev, story_private: next, prompt: saved.prompt ?? prev.prompt } as any) : prev));
+      showAlert(next ? '이야기를 나만 보기로 했어요' : '이야기를 다시 공개했어요',
+        next ? '다른 사람에게는 이야기가 보이지 않아요. 장르·스타일 같은 정보는 그대로 보여요.' : '이제 다른 사람도 이 곡의 이야기를 볼 수 있어요.');
+    } catch (err: any) {
+      console.warn('[StoryPrivate] toggle failed', { trackId: String(track.id), status: err?.response?.status });
+      showAlert('바꾸지 못했어요', err?.response?.data?.error || '잠시 후 다시 해 주세요.');
+    } finally {
+      setStoryBusy(false);
+    }
+  };
 
   // v3.174: 착장 카드 위시리스트 (웹 CharacterCoverCard 패리티)
   const wished = useWishlistStore((s) => s.wished);
@@ -1844,12 +1867,41 @@ export default function PlayerScreen({ route, navigation }: any) {
                 )
               )}
               {detailTab === 'prompt' && (
-                (track?.prompt || promptParams.length) ? (
+                (track?.prompt || promptParams.length || storyPrivate) ? (
                   <View>
-                    <AppText style={styles.detailSectionTitle}>이야기</AppText>
-                    <AppText style={styles.detailHelperText}>이 곡이 담고 있는 이야기 — 주제, 꼭 들어갈 말, 시점, 추가 요청이에요.</AppText>
-                    {/* v3.156(대표): 핵심 파라미터 칩과 중복되는 줄은 제거 — 추가 작성분만 표시 */}
-                    {promptExtraText ? <AppText style={styles.sheetText}>{promptExtraText}</AppText> : null}
+                    <View style={styles.storyHeadRow}>
+                      <AppText style={[styles.detailSectionTitle, { marginBottom: 0 }]}>이야기</AppText>
+                      {isMyTrack ? (
+                        <TouchableOpacity
+                          style={styles.storyPrivateToggle}
+                          onPress={() => toggleStoryPrivate(!storyPrivate)}
+                          disabled={storyBusy}
+                          accessibilityRole="switch"
+                          accessibilityState={{ checked: storyPrivate, busy: storyBusy }}
+                          accessibilityLabel="이야기 나만 보기"
+                        >
+                          <Feather name={storyPrivate ? 'lock' : 'unlock'} size={12} color={storyPrivate ? colors.accent.primary : colors.text.muted} />
+                          <AppText style={[styles.storyPrivateLabel, storyPrivate && { color: colors.accent.primary }]}>나만 보기</AppText>
+                          <Switch
+                            value={storyPrivate}
+                            onValueChange={(v) => toggleStoryPrivate(v)}
+                            disabled={storyBusy}
+                            style={Platform.OS === 'ios' ? { transform: [{ scale: 0.7 }] } : undefined}
+                          />
+                        </TouchableOpacity>
+                      ) : null}
+                    </View>
+                    {storyPrivate && !isMyTrack ? (
+                      <AppText style={[styles.sheetText, { color: colors.text.muted }]}>만든 사람이 이야기를 비공개로 했어요.</AppText>
+                    ) : (
+                      <>
+                        <AppText style={styles.detailHelperText}>
+                          {storyPrivate ? '나만 보는 이야기예요. 다른 사람에게는 보이지 않아요.' : '이 곡이 담고 있는 이야기 — 주제, 꼭 들어갈 말, 시점, 추가 요청이에요.'}
+                        </AppText>
+                        {/* v3.156(대표): 핵심 파라미터 칩과 중복되는 줄은 제거 — 추가 작성분만 표시 */}
+                        {promptExtraText ? <AppText style={styles.sheetText}>{promptExtraText}</AppText> : null}
+                      </>
+                    )}
 
                     {/* 곡에 저장된 값 + (내 곡이면) 생성 설정까지 합쳐서 표시 */}
                     <View style={styles.promptChipsBox}>
@@ -2549,6 +2601,10 @@ const styles = StyleSheet.create({
     marginBottom: 8,
     letterSpacing: 0.5,
   },
+  // v3.473 [StoryPrivate]
+  storyHeadRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, minHeight: 28 },
+  storyPrivateToggle: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  storyPrivateLabel: { fontSize: 12, color: colors.text.muted },
   detailHelperText: {
     fontSize: 12,
     color: colors.text.muted,

@@ -411,6 +411,20 @@ export default function MyMusicScreen({ navigation }: any) {
 
   // v3.217 ②: 공개곡 → 차트에서 숨기기(is_public=false) — 업로드와 양방향(PUT /tracks/{id} 기존 API).
   // 차트는 응답 조립 시점 is_public 재필터라 숨김 즉시 차트에서 소멸(서버 무변경 — PLAN F2).
+  // v3.473 [StoryPrivate] 곡 관리 › 이야기 나만 보기 / 다시 공개하기
+  const handleStoryPrivate = async (trackId: string, next: boolean) => {
+    console.info('[StoryPrivate] toggle from manage', { trackId, next });
+    try {
+      await api.put(`/tracks/${trackId}`, { story_private: next });
+      setTracks((prev) => prev.map((t) => (String(t.id) === trackId ? ({ ...t, story_private: next } as any) : t)));
+      showAlert(next ? '이야기를 나만 보기로 했어요' : '이야기를 다시 공개했어요',
+        next ? '다른 사람에게는 이야기가 보이지 않아요. 장르·스타일 같은 정보는 그대로 보여요.' : '이제 다른 사람도 이 곡의 이야기를 볼 수 있어요.');
+    } catch (err: any) {
+      console.warn('[StoryPrivate] manage toggle failed', { trackId, status: err?.response?.status });
+      showAlert('바꾸지 못했어요', err?.response?.data?.error || '잠시 후 다시 해 주세요.');
+    }
+  };
+
   const handleHideFromChart = (trackId: string, title: string) => {
     showAlert(
       '차트에서 숨기기',
@@ -1170,6 +1184,10 @@ export default function MyMusicScreen({ navigation }: any) {
             : [{ icon: 'upload-cloud' as const, label: '차트에 업로드', onPress: () => handlePublishToChart(String(actionTrack.id), actionTrack.title) }]),
           // v3.269 [30]: 발매 후 아티스트 재지정 — 만료 팝업 '아티스트 없이 진행'으로 나간 곡 구제
           { icon: 'user', label: '아티스트 지정', onPress: () => setRetagTrack(actionTrack) },
+          // v3.473 [StoryPrivate] 제작 노트 '이야기' 나만 보기 켜기/끄기(플레이어 제작 노트 스위치와 같은 값)
+          (actionTrack as any).story_private
+            ? { icon: 'unlock' as const, label: '이야기 다시 공개하기', onPress: () => handleStoryPrivate(String(actionTrack.id), false) }
+            : { icon: 'lock' as const, label: '이야기 나만 보기', onPress: () => handleStoryPrivate(String(actionTrack.id), true) },
           // v3.359 [Governance] 창작 기록 보기 — 저작권 등록 근거(사람의 지시·편집·선택 + 위변조 검증)
           { icon: 'file-text', label: '창작 기록 보기', onPress: () => navigation.getParent()?.navigate('CreationReport', { trackId: String(actionTrack.id), title: actionTrack.title }) },
           { icon: 'trash-2', label: '삭제', danger: true, onPress: () => handleDeleteTrack(String(actionTrack.id), actionTrack.title) },
