@@ -315,15 +315,17 @@ export default function PlayerScreen({ route, navigation }: any) {
   const shareCtaLabel = fromCard || fromYoutube ? '내 이야기로 노래 만들기' : '나도 이런 곡 만들기';
   // v3.418c: 명함 QR(휴대폰 웹) — 재생 화면 15초 뒤 설치 팝업 1회. 다른 곡으로 넘어가 CTA 가 사라지면 취소
   // v3.465: 유튜브 진입 = 실제로 5초 들은 뒤(재생 중일 때만 시계가 감, 멈추면 취소·다시 재생하면 새로 5초)
-  const installNeedsPlaying = fromYoutube || fromCard; // v3.467: 명함도 유튜브처럼 실제로 5초 들은 뒤
+  // v3.470: 유튜브 진입 = 들어오자마자 팝업(대표 12-14), [더 들을게요]·바깥 누름 = 그 손길로 바로 재생. 명함 QR = 5초 들은 뒤 그대로
+  const shareListenRef = useRef<() => void>(() => {});
+  const installNeedsPlaying = !fromYoutube && fromCard; // v3.467: 명함은 실제로 5초 들은 뒤
   useEffect(() => {
     if (!cardStoreOs || !showShareCta || cardInstallAutoShown) return;
     if (installNeedsPlaying && !isPlaying) return;
     const t = setTimeout(() => {
       if (cardInstallAutoShown) return;
       cardInstallAutoShown = true;
-      showCardInstallPopup('auto', shareRouteTrackId, fromCard, fromYoutube);
-    }, INSTALL_AUTO_MS);
+      showCardInstallPopup('auto', shareRouteTrackId, fromCard, fromYoutube, fromYoutube ? () => shareListenRef.current() : undefined);
+    }, fromYoutube ? YOUTUBE_INSTALL_AUTO_MS : INSTALL_AUTO_MS);
     return () => clearTimeout(t);
   }, [cardStoreOs, showShareCta, shareRouteTrackId, installNeedsPlaying, isPlaying, fromCard, fromYoutube]);
   const handleShareCta = () => {
@@ -1363,6 +1365,12 @@ export default function PlayerScreen({ route, navigation }: any) {
     console.info('[TrackLink] gesture-play', { id: track?.id ? String(track.id) : null, called });
     if (!called) loadAndPlay(track); // element/src 없음(비정상) — 일반 로드로 복구
   };
+  // v3.470 유튜브 설치 팝업 [더 들을게요]·바깥 누름 → 같은 손길로 재생(이미 재생 중이면 그대로)
+  shareListenRef.current = () => {
+    if (Platform.OS !== 'web') return;
+    if (usePlayerStore.getState().isPlaying) { setTapOverlayDismissed(true); return; }
+    handleShareTapPlay();
+  };
 
   // v3.161b(대표 확정): 커버 = 음악재생바(슬라이더)와 같은 가로폭(winW-48)의 정사각.
   // 세로 여백 압축으로 확보한 공간 기준, 화면이 그래도 작으면 정사각을 줄여 토글 보존.
@@ -2070,9 +2078,10 @@ const SHARE_CTA_RESERVE = 40;
 // v3.465 [YouTubeLink] 유튜브 설명 링크로 온 휴대폰 방문자 — 5초 들은 뒤 설치 팝업 1회(대표 12-09 "5초 정도 들으면")
 // v3.467 명함 QR 도 같은 규칙(대표 12-10, 종전 v3.418c 는 화면 도착 15초 뒤)
 const INSTALL_AUTO_MS = 5000;
+const YOUTUBE_INSTALL_AUTO_MS = 600; // v3.470 유튜브 = 곡 화면이 뜨자마자(화면이 자리 잡을 틈만)
 let cardInstallAutoShown = false;
 
-function showCardInstallPopup(reason: 'cta' | 'auto', trackId: string, card: boolean, youtube: boolean): void {
+function showCardInstallPopup(reason: 'cta' | 'auto', trackId: string, card: boolean, youtube: boolean, onListen?: () => void): void {
   console.info('[CardQR] 설치 팝업', { reason, id: trackId, card, youtube });
   // v3.466 측정: 팝업이 뜬 순간 1건(auto = 들은 뒤 자동, cta = 버튼) — 관리자 '유튜브 유입'
   try {
@@ -2085,7 +2094,7 @@ function showCardInstallPopup(reason: 'cta' | 'auto', trackId: string, card: boo
     '앱에서 내 노래 만들기',
     'MAIDOL 앱을 받으면 내 이야기로 노래를 만들 수 있어요. 무료예요.',
     [
-      { text: '더 들을게요', style: 'cancel' },
+      { text: '더 들을게요', style: 'cancel', onPress: onListen },
       {
         text: '앱 설치하기',
         onPress: () => {
