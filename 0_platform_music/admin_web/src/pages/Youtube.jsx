@@ -13,6 +13,7 @@ const YT_VIDEO_BY_TITLE = {
   '캪틴큐': 'cji9UguX55E',
   '착각 착각 마': '_hHeTQcHYd8',
   '똑같이': 'an4xC3SWtEk',
+  '알았는데': 'Uek8Sk6fdq0',
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
