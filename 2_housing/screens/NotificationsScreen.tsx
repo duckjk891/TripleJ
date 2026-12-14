@@ -13,7 +13,7 @@ import { spacing } from '../theme/spacing';
 
 interface Notification {
   id: string;
-  type: 'follow' | 'comment' | 'reply' | 'like' | 'feed' | 'star' | 'club_promo' | 'club_album';
+  type: 'follow' | 'comment' | 'reply' | 'like' | 'feed' | 'star' | 'club_promo' | 'club_album' | 'release_request';
   actor_id: string;
   actor_nickname?: string;
   target_id?: string | null;
@@ -40,6 +40,8 @@ const TYPE_META: Record<string, { icon: any; label: (n: Notification) => string 
   },
   // v3.305 [ClubAlbum] 크루 앨범 참여곡 제출(→크루장)·수록/미수록(→멤버) — 상세는 preview 줄
   club_album: { icon: 'disc', label: (n) => (n.target_type === 'carol' ? '크리스마스 이벤트 소식' : `크루 앨범 소식 · ${n.actor_nickname ?? ''}님`) }, // v3.438
+  // v3.474 [ReleaseRequest] 낙서장 발매 전 곡에 발매 요청 — preview = 「곡」 발매를 기다리고 있어요
+  release_request: { icon: 'music', label: (n) => `${n.actor_nickname ?? '누군가'}님이 발매를 기다려요` },
 };
 
 const parseUtc = (iso: string) => new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : iso + 'Z');
@@ -114,6 +116,10 @@ export default function NotificationsScreen() {
       navigation.navigate('UserChannel', { authorId: n.actor_id, name: n.actor_nickname });
     } else if (n.type === 'star') {
       navigation.navigate('StarHistory');
+    } else if (n.type === 'release_request') {
+      // v3.474 [ReleaseRequest] 내 음악(곡 목록)에서 '발매 요청 N명 · 발매하기'로 바로 발매
+      if (__DEV__) console.info('[Notifications] open release request', { feedId: n.target_id });
+      navigation.navigate('MainTabs', { screen: 'MyMusic' });
     } else if (n.target_type === 'carol') { // v3.438 캐롤 승인·반려
       navigation.navigate('MainTabs', carolTarget(/승인됐어요/.test(n.preview ?? '') ? 'any' : undefined).params); // v3.444 승인이면 룰렛까지
     } else if ((n.target_type === 'club_promo' || n.target_type === 'club_album') && n.target_id) {

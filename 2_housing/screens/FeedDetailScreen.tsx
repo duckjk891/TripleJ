@@ -22,6 +22,8 @@ import TrackActionSheet from '../components/TrackActionSheet';
 import { playTrackNow } from '../services/playback';
 import { diaryPreview, useDiaryPreviewStore } from '../services/diaryPreview'; // v3.456 [DiaryChorus]
 import { needsChorusClip } from '../utils/diaryPreviewLogic';
+import ReleaseRequestLine from '../components/feed/ReleaseRequestLine'; // v3.474 발매 요청
+import { maybePromptReleaseRequest, syncReleaseRequests } from '../services/releaseRequest';
 import { useIsChild } from '../utils/kidsMode';
 import { startStorySongFromFeed } from '../utils/makeLike'; // v3.410 [StorySong] 이 낙서로 노래 만들기
 import { DIARY_SONG_ENABLED } from '../utils/diary';
@@ -82,8 +84,14 @@ export default function FeedDetailScreen() {
       setFeed(data);
       setNotFound(!data);
       // 트랙 블록 스탯(재생수·좋아요) 병합 — FeedScreen v3.69 관행
-      const ids = [...new Set(((data?.blocks || []) as FeedBlock[])
-        .filter((b) => b.type === 'track' && b.track?.id).map((b) => String(b.track!.id)))].slice(0, 20);
+      // v3.474: 발매 전(비공개) 곡은 상세 조회 생략(남에겐 404 — 숨은 오류만 쌓였다), 내 발매 요청 여부만 맞춘다
+      const trackBlocksAll = ((data?.blocks || []) as FeedBlock[]).filter((b) => b.type === 'track' && b.track?.id);
+      const ids = [...new Set(trackBlocksAll.filter((b) => b.track!.is_public !== false).map((b) => String(b.track!.id)))].slice(0, 20);
+      const meNow = useAuthStore.getState().user;
+      if (meNow) {
+        const locked = trackBlocksAll.filter((b) => needsChorusClip(b.track, meNow.id)).map((b) => String(b.track!.id));
+        if (locked.length) void syncReleaseRequests(locked);
+      }
       if (ids.length) {
         if (useAuthStore.getState().user) syncLikes(ids);
         const results = await Promise.allSettled(ids.map((id) => api.get(`/tracks/${id}`)));
@@ -150,7 +158,7 @@ export default function FeedDetailScreen() {
     if (!track?.id) return;
     if (isLocked(track)) {
       if (String(chorusTrackId) === String(track.id)) diaryPreview.stopChorus();
-      else playDiaryTrack(track);
+      else { playDiaryTrack(track); void maybePromptReleaseRequest(String(track.id)); } // v3.474 같은 곡엔 한 번만
       return;
     }
     const s = usePlayerStore.getState();
@@ -183,9 +191,7 @@ export default function FeedDetailScreen() {
           onMore={() => { if (requireLogin()) setActionTrack(rowTrack); }}
         />
         {needsChorusClip(track, user?.id) ? (
-          <AppText variant="caption" style={{ color: colors.text.secondary, marginTop: 4, marginLeft: 4 }}>
-            아직 발매 전 곡이라 후렴만 들을 수 있어요
-          </AppText>
+          <ReleaseRequestLine trackId={track.id} requireLogin={requireLogin} />
         ) : null}
       </View>
     );

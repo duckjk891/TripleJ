@@ -121,6 +121,8 @@ export default function MyMusicScreen({ navigation }: any) {
   const [tracks, setTracks] = useState<Track[]>([]);
   // v3.274 [48]: 발매곡 총수(서버 pagination.total) — 목록 limit과 무관한 정답 숫자
   const [trackTotal, setTrackTotal] = useState<number | null>(null);
+  // v3.474 [ReleaseRequest] 발매 전 곡별 발매 요청 수(남이 낙서장에서 요청) — 발매하면 서버가 빼고 준다
+  const [releaseRequests, setReleaseRequests] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [expandedLyrics, setExpandedLyrics] = useState<Set<string>>(new Set());
@@ -169,6 +171,13 @@ export default function MyMusicScreen({ navigation }: any) {
       // [48] 발매곡 지표는 잘린 배열 길이 대신 서버 집계(pagination.total — 비공개 포함) 우선
       if (typeof res.data?.pagination?.total === 'number') setTrackTotal(res.data.pagination.total);
       if (list.length) syncLikes(list.map((t: Track) => String(t.id)));
+      if (list.some((t: Track) => t.is_public === false)) {
+        api.get('/release-requests/received')
+          .then((r) => setReleaseRequests(r.data?.counts || {}))
+          .catch((err: any) => console.warn('[ReleaseRequest] 받은 요청 수 조회 실패', { status: err?.response?.status }));
+      } else {
+        setReleaseRequests({});
+      }
     } catch (e) {
       console.error('[MyMusic] fetch error', e);
     } finally {
@@ -730,6 +739,18 @@ export default function MyMusicScreen({ navigation }: any) {
           ))}
           {item.is_public ? (
             <AppText style={{ fontSize: 10, color: colors.status.success, fontWeight: '600' }}>차트 스트리밍 중</AppText>
+          ) : null}
+          {!item.is_public && (releaseRequests[String(item.id)] ?? 0) > 0 ? (
+            // v3.474 [ReleaseRequest] 낙서장에서 발매를 기다리는 사람 수 — 누르면 바로 발매(차트 업로드) 확인
+            <TouchableOpacity
+              onPress={() => handlePublishToChart(String(item.id), item.title)}
+              style={{ backgroundColor: 'rgba(124,58,237,0.12)', borderRadius: 999, paddingHorizontal: 7, paddingVertical: 1 }}
+              accessibilityLabel="발매 요청 보고 발매하기"
+            >
+              <AppText style={{ fontSize: 10, color: colors.accent.primary, fontWeight: '700' }}>
+                {`발매 요청 ${releaseRequests[String(item.id)]}명 · 발매하기`}
+              </AppText>
+            </TouchableOpacity>
           ) : null}
         </View>
       }
