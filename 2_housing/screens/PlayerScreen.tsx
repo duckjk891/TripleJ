@@ -72,6 +72,7 @@ import { useIsChild } from '../utils/kidsMode';
 import { trackEvent } from '../utils/screenAnalytics';
 import { normalizeShareId } from '../utils/trackLink';
 import { CARD_QR_APP_INSTALL, openAppStoreFromWeb, webMobileOs } from '../utils/storeLinks'; // v3.418 명함 QR
+import { quietWebInstall } from '../utils/webInstallPopup';
 // v3.256 [MakeLike]: v3.237 공유 CTA 목적지 배선 공용화(동작 불변) — 시트 '이 곡 느낌으로 만들기'와 같은 집
 import { navigateShareCtaDestination } from '../utils/makeLike';
 import { resolveStylingView, STYLING_TEXT } from '../utils/playerStyling';
@@ -2161,6 +2162,7 @@ let cardInstallAutoShown = false;
 
 function showCardInstallPopup(reason: 'cta' | 'auto', trackId: string, card: boolean, youtube: boolean, onListen?: () => void): void {
   console.info('[CardQR] 설치 팝업', { reason, id: trackId, card, youtube });
+  quietWebInstall('week'); // v3.475 새로고침해도 차트 쪽 설치 팝업이 또 뜨지 않게
   // v3.466 측정: 팝업이 뜬 순간 1건(auto = 들은 뒤 자동, cta = 버튼) — 관리자 '유튜브 유입'
   try {
     const shown: Record<string, string | number | boolean> = { track_id: trackId, reason, logged_in: !!useAuthStore.getState().user };

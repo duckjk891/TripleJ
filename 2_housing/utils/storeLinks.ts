@@ -26,10 +26,11 @@ export function webMobileOs(): 'android' | 'ios' | null {
  * v3.468 어디서 와서 설치했는지 Play 에 남기는 표시(UTM). Play Console > 획득 보고서에서 utm_source·utm_campaign 별 설치 수로 보임.
  *   utm_campaign = 곡 ID. 아이폰 App Store 는 공급자 토큰(pt) 없이는 캠페인 표시가 안 돼서 종전 주소 그대로.
  */
-export type StoreCampaign = { source: 'youtube' | 'card'; trackId?: string };
+export type StoreCampaign = { source: 'youtube' | 'card' | 'direct'; trackId?: string };
 export function playStoreUrlFor(c?: StoreCampaign): string {
   if (!c) return PLAY_STORE_URL;
-  const ref = `utm_source=${c.source}&utm_medium=${c.source === 'youtube' ? 'video_link' : 'qr'}`
+  const medium = { youtube: 'video_link', card: 'qr', direct: 'web_popup' }[c.source]; // v3.475 direct = 웹앱 직접 접속 팝업
+  const ref = `utm_source=${c.source}&utm_medium=${medium}`
     + (c.trackId ? `&utm_campaign=${encodeURIComponent(c.trackId)}` : '');
   return `${PLAY_STORE_URL}&referrer=${encodeURIComponent(ref)}`;
 }

@@ -6,10 +6,12 @@ import { navigateGlobal, whenPastSplash } from '../services/navigationRef';
 import { openLoginModal } from './loginModal';
 import { isGuestTrialUsed, isGuestComposeUsed, getGuestPendingGen } from './guestTrial';
 import { showAlert } from './appAlert';
+import { quietWebInstall } from './webInstallPopup';
 import { useLyricsStore } from '../stores/lyricsStore';
 import { clearStorySong, setStoryInput, storySongAvailable } from './storySong'; // v3.413 체험 = 재료 담기
 
 export async function startGuestLyricsTrial(source: string): Promise<void> {
+  quietWebInstall('today'); // v3.475 체험을 시작한 날은 앱 설치 팝업으로 끊지 않는다
   // v3.419: 시작 화면(5초) 중에 누르면, 시작 화면이 끝난 뒤 이동(그 전에 가면 시작 화면이 차트로 덮어씀)
   await whenPastSplash();
   let used = false;

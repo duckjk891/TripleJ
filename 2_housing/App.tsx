@@ -73,6 +73,7 @@ import {
 } from './utils/tutorialGate';
 import { initRewardedAds } from './hooks/useRewardedSkipAd';
 import { waitModalTurn } from './utils/modalTurn'; // v3.384 [ModalTurn]
+import { startWebInstallPopup } from './utils/webInstallPopup'; // v3.475
 import { getStarStationStatus, claimStarStationWithNotice, durationLabel } from './services/starStationService'; // v3.388
 import { initNativePush, onNativePushOpened, onWebPushOpened, syncNativePushOnLogin, setNativePushAsker, pushNudgeKind, markPushNudged, enablePushFromNudge } from './services/pushService';
 import { pushTargetFor, carolTarget } from './utils/pushTarget'; // v3.436
@@ -919,6 +920,7 @@ function GlobalModals() {
 
 // v3.235 B5 [TrackLink] 웹 `?track=` 캡처 — 모듈 로드 시 1회(React Navigation 이 주소를 바꾸기 전).
 // `?ref=` 추천코드 캡처(AuthPanel 모듈 로드)와 독립 — 서로의 파라미터를 건드리지 않는다.
+startWebInstallPopup(); // v3.475 [WebInstall] 휴대폰 웹 직접 접속 → 앱 설치 팝업(주소 파라미터가 지워지기 전에 판정)
 captureWebTrackLink();
 // v3.305 [ClubLink] 웹 `?club=&i=&album=` 캡처 — 트랙 링크와 같은 시점(주소 변경 전). 초대 코드는 7일 보관.
 captureWebClubLink();
