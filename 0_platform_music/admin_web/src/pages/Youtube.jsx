@@ -16,6 +16,7 @@ const YT_VIDEO_BY_TITLE = {
   '알았는데': 'Uek8Sk6fdq0',
   '유행은 너무 빨라': 'k-bsz7BbsIs',
   '집안일 송': 'tggQJuJonxs',
+  '아직, 아이': 'KGrn6rYrLKs',
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
