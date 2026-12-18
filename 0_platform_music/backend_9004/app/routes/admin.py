@@ -74,9 +74,51 @@ async def _log_admin_action(
     )
 
 
+async def _log_admin_view(current_admin, action: str, target_type: str, target_id, details: Optional[dict] = None):
+    """v3.359 [Governance] 관리자 개인정보 열람 기록(접속기록) — 자체 연결·best-effort(실패해도 열람은 진행)."""
+    try:
+        from ..database import postgres as _pg
+        async with _pg._pool.acquire() as _c:
+            await _log_admin_action(_c, str(current_admin["id"]), action, target_type, str(target_id)[:300], details)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[admin-view] log failed action=%s err=%s", action, type(e).__name__)
+
+
 # ---------------------------------------------------------------------------
 # 1. GET /dashboard
 # ---------------------------------------------------------------------------
+
+@router.post("/session/refresh")
+async def refresh_admin_session(current_admin=Depends(get_admin_user), conn=Depends(get_pg)):
+    """admin-web 1004 — 관리자 웹 자동 로그인: 유효한 토큰으로 새 7일 토큰·세션을 재발급(슬라이딩).
+
+    DB 의 현재 role·정지 여부를 다시 확인한다(권한 회수·정지된 계정은 연장 불가).
+    """
+    from .auth import _create_token, _save_session
+
+    try:
+        uid = uuid.UUID(str(current_admin["id"]))
+    except (ValueError, KeyError, TypeError):
+        return JSONResponse(status_code=401, content={"error": "세션이 만료되었습니다. 다시 로그인해주세요."})
+    row = await conn.fetchrow(
+        "SELECT id, email, nickname, profile_image, role, is_banned, account_status "
+        "FROM users WHERE id = $1", uid,
+    )
+    if (not row or (row["role"] or "user") != "admin" or row["is_banned"]
+            or (row["account_status"] or "active") != "active"):
+        return JSONResponse(status_code=403, content={"error": "관리자 권한이 필요합니다."})
+    user_id = str(row["id"])
+    token = _create_token(user_id, row["email"], row["nickname"], "admin")
+    await _save_session(user_id, row["email"], row["nickname"], row["profile_image"], role="admin")
+    logger.info("[admin] session refresh admin=%s", _short(user_id))
+    return {
+        "token": token,
+        "user": {
+            "id": user_id, "email": row["email"], "nickname": row["nickname"],
+            "profile_image": row["profile_image"], "role": "admin",
+        },
+    }
+
 
 @router.get("/dashboard")
 async def dashboard(current_admin=Depends(get_admin_user), conn=Depends(get_pg)):
@@ -212,6 +254,7 @@ async def get_user_detail(
     current_admin=Depends(get_admin_user),
     conn=Depends(get_pg),
 ):
+    await _log_admin_view(current_admin, "view_user", "user", user_id)  # v3.359 열람 기록
     try:
         uid = uuid.UUID(user_id)
     except ValueError:
@@ -610,13 +653,16 @@ def _feed_text_excerpt(doc: dict) -> str:
     return ""
 
 
-async def _hydrate_report_targets(mongo, reports: list) -> None:
+async def _hydrate_report_targets(mongo, reports: list, conn=None) -> None:
     """신고 목록에 대상 스냅샷(target) 일괄 첨부 — 타입별 1쿼리 $in.
 
     트랙: title·cover_image_url·uploader_nickname / 피드: kind·텍스트 첫 100자·
     author_nickname / 댓글: text·author_nickname. 삭제된 대상은 {"deleted": True}.
+    v3.249 — club_member(PG users 유저 대상)는 conn 이 있을 때 닉네임 조인(1쿼리);
+    실패·미전달은 접수 시점 증거 스냅샷(target_summary) → {"deleted": True} 순 폴백.
     """
-    ids_by_type = {"track": set(), "feed": set(), "comment": set()}
+    ids_by_type = {"track": set(), "feed": set(), "comment": set(), "track_comment": set(),
+                   "club_post": set(), "club": set(), "club_message": set()}  # v3.232 G2 · v3.245 · v3.252 [Club]
     for r in reports:
         if r["target_type"] in ids_by_type and ObjectId.is_valid(r["target_id"]):
             ids_by_type[r["target_type"]].add(r["target_id"])
@@ -670,6 +716,118 @@ async def _hydrate_report_targets(mongo, reports: list) -> None:
                 "author_id": d.get("author_id"),
                 "feed_id": d.get("feed_id"),
             }
+
+    if ids_by_type["track_comment"]:  # v3.232 G2 — 곡 댓글 스냅샷(댓글 규칙과 동일 필드, feed_id 대신 track_id)
+        oids = [ObjectId(t) for t in ids_by_type["track_comment"]]
+        docs = await mongo.track_comments.find(
+            {"_id": {"$in": oids}},
+            {"text": 1, "author_nickname": 1, "author_id": 1, "track_id": 1},
+        ).to_list(length=len(oids))
+        for d in docs:
+            snap[("track_comment", str(d["_id"]))] = {
+                "text": d.get("text"),
+                "author_nickname": d.get("author_nickname"),
+                "author_id": d.get("author_id"),
+                "track_id": d.get("track_id"),
+            }
+
+    if ids_by_type["club_post"]:  # v3.245 [Club] — feeds 문서(피드 스냅샷 규칙 동일 + club_id)
+        oids = [ObjectId(t) for t in ids_by_type["club_post"]]
+        docs = await mongo.feeds.find(
+            {"_id": {"$in": oids}},
+            {"kind": 1, "blocks": 1, "author_nickname": 1, "author_id": 1,
+             "is_public": 1, "report_blinded": 1, "club_id": 1},
+        ).to_list(length=len(oids))
+        for d in docs:
+            snap[("club_post", str(d["_id"]))] = {
+                "kind": d.get("kind") or "feed",
+                "text_excerpt": _feed_text_excerpt(d),
+                "author_nickname": d.get("author_nickname"),
+                "author_id": d.get("author_id"),
+                "club_id": d.get("club_id"),
+                "is_public": bool(d.get("is_public", False)),
+                "report_blinded": bool(d.get("report_blinded", False)),
+            }
+
+    if ids_by_type["club"]:  # v3.245 [Club] — 클럽 프로필
+        oids = [ObjectId(t) for t in ids_by_type["club"]]
+        docs = await mongo.clubs.find(
+            {"_id": {"$in": oids}},
+            {"name": 1, "description": 1, "owner_id": 1, "member_count": 1, "report_blinded": 1},
+        ).to_list(length=len(oids))
+        for d in docs:
+            snap[("club", str(d["_id"]))] = {
+                "name": d.get("name"),
+                "text_excerpt": str(d.get("description") or "")[:_FEED_EXCERPT_LEN],
+                "owner_id": d.get("owner_id"),
+                "member_count": int(d.get("member_count") or 0),
+                "report_blinded": bool(d.get("report_blinded", False)),
+            }
+
+    if ids_by_type["club_message"]:  # v3.252 [Club] — 크루 단톡방 메시지(어드민은 deleted 여도 원문 표시)
+        oids = [ObjectId(t) for t in ids_by_type["club_message"]]
+        docs = await mongo.club_chat_messages.find(
+            {"_id": {"$in": oids}},
+            {"text": 1, "sender_id": 1, "club_id": 1, "deleted": 1},
+        ).to_list(length=len(oids))
+        for d in docs:
+            snap[("club_message", str(d["_id"]))] = {
+                "text": d.get("text"),
+                "sender_id": d.get("sender_id"),
+                "club_id": d.get("club_id"),
+                "deleted": bool(d.get("deleted")),
+            }
+
+    # admin-web 1004 — dm_message: 본문·발신자·첨부 이미지 수(라이브). 이미지 원본은 증거 스냅샷
+    # (evidence.items image_N) 또는 image_object_names → /api/admin/media 프록시로 열람.
+    dm_ids = [r["target_id"] for r in reports
+              if r["target_type"] == "dm_message" and ObjectId.is_valid(r["target_id"])]
+    if dm_ids:
+        try:
+            oids = [ObjectId(t) for t in set(dm_ids)]
+            docs = await mongo.dm_messages.find(
+                {"_id": {"$in": oids}},
+                {"text": 1, "sender_id": 1, "image_object_name": 1, "image_object_names": 1},
+            ).to_list(length=len(oids))
+            for d in docs:
+                names = list(d.get("image_object_names") or [])
+                if d.get("image_object_name") and d["image_object_name"] not in names:
+                    names.insert(0, d["image_object_name"])
+                snap[("dm_message", str(d["_id"]))] = {
+                    "text": d.get("text"),
+                    "sender_id": d.get("sender_id"),
+                    "image_object_names": names,
+                    "image_count": len(names),
+                }
+        except Exception as e:  # noqa: BLE001 — 실패는 target_summary 폴백(큐 유지)
+            logger.warning("[admin-report] dm_message hydrate failed err=%s", type(e).__name__)
+
+    # v3.249 [Club] — club_member 는 PG users(UUID) 유저 대상: Mongo 경로와 분리 조인
+    cm_ids = sorted({r["target_id"] for r in reports if r["target_type"] == "club_member"})
+    if cm_ids and conn is not None:
+        try:
+            rows = await conn.fetch(
+                "SELECT id::text AS id, nickname FROM users WHERE id::text = ANY($1)", cm_ids
+            )
+            for row in rows:
+                snap[("club_member", row["id"])] = {"nickname": row["nickname"]}
+        except Exception as e:  # noqa: BLE001 — 실패는 target_summary/{"deleted"} 폴백(큐 유지)
+            logger.warning("[admin-report] club_member hydrate failed err=%s", type(e).__name__)
+
+    # admin-web 1004 — dm_message 발신자 닉네임(1쿼리)
+    dm_sender_ids = sorted({str(v["sender_id"]) for k, v in snap.items()
+                            if k[0] == "dm_message" and v.get("sender_id")})
+    if dm_sender_ids and conn is not None:
+        try:
+            rows = await conn.fetch(
+                "SELECT id::text AS id, nickname FROM users WHERE id::text = ANY($1)", dm_sender_ids
+            )
+            nick = {row["id"]: row["nickname"] for row in rows}
+            for k, v in snap.items():
+                if k[0] == "dm_message":
+                    v["author_nickname"] = nick.get(str(v.get("sender_id")))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[admin-report] dm_message sender hydrate failed err=%s", type(e).__name__)
 
     for r in reports:
         live = snap.get((r["target_type"], r["target_id"]))
@@ -763,7 +921,7 @@ async def list_reports(
             rep["appeal"] = appeals.get(rep["id"])
 
     mongo = get_mongo()
-    await _hydrate_report_targets(mongo, reports)
+    await _hydrate_report_targets(mongo, reports, conn)  # v3.249 — club_member 닉네임 조인
     logger.info(
         "[admin-report] list admin=%s status=%s page=%d returned=%d total=%d",
         _short(current_admin["id"]), status or "all", page, len(reports), total,
@@ -826,6 +984,31 @@ async def handle_report(
     if not report:
         return JSONResponse(status_code=404, content={"error": "신고를 찾을 수 없습니다."})
 
+    # v3.249 [Club] — 멤버 신고(club_member)는 유저 대상(콘텐츠 아님): 콘텐츠 조치 없음, 기각(dismiss)만 지원.
+    # blind/confirm_delete 는 유저 대상엔 미적용(오적용 시 strike 오귀속 위험 — 상태 가드보다 먼저 차단).
+    if report["target_type"] == "club_member" and action != "dismiss":
+        logger.info(
+            "[admin-report] club_member unsupported_action report=%s action=%s",
+            _short(report_id), action,
+        )
+        return JSONResponse(
+            status_code=400,
+            content={"error": "멤버 신고는 기각(dismiss)으로만 처리할 수 있습니다.", "code": "unsupported_action"},
+        )
+
+    # v3.252 [Club] — 크루 채팅 메시지(club_message)는 delete(=deleted:true 소프트 삭제)/dismiss 만.
+    # blind/confirm_delete/restore 는 미적용(공개 플래그 없음·파기 파이프라인 없음) — 상태 가드보다 먼저 차단.
+    if report["target_type"] == "club_message" and action not in ("delete", "dismiss"):
+        logger.info(
+            "[admin-report] club_message unsupported_action report=%s action=%s",
+            _short(report_id), action,
+        )
+        return JSONResponse(
+            status_code=400,
+            content={"error": "크루 채팅 신고는 삭제(delete) 또는 기각(dismiss)으로만 처리할 수 있습니다.",
+                     "code": "unsupported_action"},
+        )
+
     # 상태 가드 — restore 는 blind 처리 완료 신고에만, 그 외는 pending 에만.
     if action == "restore":
         if not (report["status"] == "actioned" and report["action"] == "blind"):
@@ -847,12 +1030,19 @@ async def handle_report(
 
     # 타입별 액션 화이트리스트 — 트랙·피드 delete 미지원(confirm_delete 사용),
     # 댓글 blind/confirm_delete/restore 미지원(공개 플래그 없음 — 삭제로 처리).
-    if target_type == "comment" and action in ("blind", "confirm_delete", "restore"):
+    # v3.232 G2 — 곡 댓글(track_comment)도 댓글과 같은 규칙(삭제·기각만).
+    if target_type in ("comment", "track_comment") and action in ("blind", "confirm_delete", "restore"):
         return JSONResponse(status_code=400, content={"error": "댓글은 블라인드·확정 삭제·복원 대상이 아닙니다. 삭제로 처리해주세요."})
-    if action == "delete" and target_type in ("track", "feed"):
+    if action == "delete" and target_type in ("track", "feed", "club_post"):
         return JSONResponse(
             status_code=400,
             content={"error": "트랙·피드 삭제는 확정 삭제(confirm_delete)로 처리해주세요."},
+        )
+    # v3.245 [Club] — 클럽 프로필은 MVP 최소 구현: 블라인드/복원/기각만(삭제 계열 미지원)
+    if target_type == "club" and action in ("delete", "confirm_delete"):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "클럽은 블라인드·복원·기각으로만 처리할 수 있습니다."},
         )
 
     async def _invalidate_track_caches(track_oid_str: str):
@@ -912,7 +1102,8 @@ async def handle_report(
             await _invalidate_track_caches(target_id)
             await _es_reindex_track(oid)
 
-        elif action == "blind" and target_type == "feed":
+        elif action == "blind" and target_type in ("feed", "club_post"):
+            # v3.245 [Club] — club_post 는 feeds 문서(kind='club') — 피드 블라인드 분기 동일
             current_doc = await mongo.feeds.find_one({"_id": oid}, {"is_public": 1})
             if not current_doc:
                 return JSONResponse(status_code=404, content={"error": "신고 대상을 찾을 수 없습니다. (이미 삭제됨 — 확정 삭제/기각으로 처리해주세요)"})
@@ -922,6 +1113,19 @@ async def handle_report(
                 {"$set": {"is_public": False, "report_blinded": True,
                           "updated_at": datetime.utcnow()}},
             )
+
+        elif action == "blind" and target_type == "club":
+            # v3.245 [Club] — 클럽 블라인드: report_blinded 만 세움(공개 플래그 없음).
+            # 효과 = 목록 제외 + 비관리자 상세 404 + 게시판·가입·플리 생성 404(get_club_or_404 공통).
+            current_doc = await mongo.clubs.find_one({"_id": oid}, {"report_blinded": 1})
+            if not current_doc:
+                return JSONResponse(status_code=404, content={"error": "신고 대상을 찾을 수 없습니다. (이미 삭제됨 — 기각으로 처리해주세요)"})
+            new_prev_state = {"report_blinded": bool(current_doc.get("report_blinded", False))}
+            await mongo.clubs.update_one(
+                {"_id": oid},
+                {"$set": {"report_blinded": True, "updated_at": datetime.utcnow()}},
+            )
+            logger.info("[Club] admin blind club=%s report=%s admin=%s", _short(target_id), _short(report_id), _short(admin_id))
 
         elif action == "delete" and target_type == "comment":
             comment = await mongo.feed_comments.find_one({"_id": oid})
@@ -937,28 +1141,88 @@ async def handle_report(
                 )
             detail["feed_id"] = feed_id
 
+        elif action == "delete" and target_type == "club_message":
+            # v3.252 [Club] — 크루 채팅 메시지: deleted:true 소프트 삭제(원문 보존 — 표시 계층 마스킹).
+            # 이미 deleted(작성자·크루장 선삭제)여도 200 진행 — 판정(actioned) 자체가 목적.
+            msg = await mongo.club_chat_messages.find_one({"_id": oid})
+            if not msg:
+                return JSONResponse(status_code=404, content={"error": "신고 대상을 찾을 수 없습니다. (이미 삭제됨 — 기각 처리해주세요)"})
+            await mongo.club_chat_messages.update_one(
+                {"_id": oid},
+                {"$set": {"deleted": True, "deleted_by": "admin",
+                          "deleted_at": datetime.now(timezone.utc)}},
+            )
+            detail["club_id"] = msg.get("club_id")
+            detail["already_deleted"] = bool(msg.get("deleted"))
+            logger.info(
+                "[admin-report] club_message delete report=%s msg=%s club=%s already=%s",
+                _short(report_id), _short(target_id), _short(msg.get("club_id")), bool(msg.get("deleted")),
+            )
+
+        elif action == "delete" and target_type == "track_comment":
+            # v3.232 G2 — 곡 댓글 삭제 조치: 사용자 삭제(tracks.delete_track_comment)와 같은 규칙 —
+            # 최상위 댓글이면 답글도 함께 삭제(고아 방지), 실제 삭제 수만큼 comment_count 감소(음수 방지).
+            tcomment = await mongo.track_comments.find_one({"_id": oid})
+            if not tcomment:
+                return JSONResponse(status_code=404, content={"error": "신고 대상을 찾을 수 없습니다. (이미 삭제됨 — 기각 처리해주세요)"})
+            tc_track_id = tcomment.get("track_id")
+            removed = 0
+            if not tcomment.get("parent_id"):
+                child_del = await mongo.track_comments.delete_many(
+                    {"track_id": tc_track_id, "parent_id": str(tcomment["_id"])}
+                )
+                removed += child_del.deleted_count
+            own_del = await mongo.track_comments.delete_one({"_id": oid})
+            removed += own_del.deleted_count
+            if tc_track_id and ObjectId.is_valid(tc_track_id) and removed:
+                fresh = await mongo.tracks.find_one({"_id": ObjectId(tc_track_id)}, {"comment_count": 1})
+                cur = int((fresh or {}).get("comment_count") or 0)
+                dec = min(removed, cur)
+                if dec:
+                    await mongo.tracks.update_one({"_id": ObjectId(tc_track_id)}, {"$inc": {"comment_count": -dec}})
+            detail["track_id"] = tc_track_id
+            detail["removed"] = removed
+            logger.info(
+                "[admin-report] track_comment delete report=%s comment=%s track=%s removed=%d",
+                _short(report_id), _short(target_id), _short(tc_track_id), removed,
+            )
+
         elif action == "restore":
-            # v138 — prev_state 복원 + report_blinded 해제 (트랙·피드)
-            coll = mongo.tracks if target_type == "track" else mongo.feeds
+            # v138 — prev_state 복원 + report_blinded 해제 (트랙·피드 · v3.245: 클럽 글/클럽)
+            if target_type == "track":
+                coll = mongo.tracks
+            elif target_type == "club":
+                coll = mongo.clubs
+            else:
+                coll = mongo.feeds  # feed · club_post(v3.245 — feeds 문서)
             current_doc = await coll.find_one({"_id": oid}, {"report_blinded": 1})
             if not current_doc:
                 return JSONResponse(status_code=404, content={"error": "복원할 대상이 이미 삭제되었습니다."})
             prev = _parse_jsonb(report["prev_state"]) or {}
-            restored_public = bool(prev.get("is_public", True))
-            await coll.update_one(
-                {"_id": oid},
-                {"$set": {"is_public": restored_public, "report_blinded": False,
-                          "updated_at": datetime.now(timezone.utc)}},
-            )
-            if target_type == "track":
-                await _invalidate_track_caches(target_id)
-                await _es_reindex_track(oid)
-            resolution = "restored"
-            detail["restored_is_public"] = restored_public
-            logger.info(
-                "[admin-report] restore ok report=%s type=%s target=%s is_public=%s",
-                _short(report_id), target_type, _short(target_id), restored_public,
-            )
+            if target_type == "club":
+                # v3.245 [Club] — 클럽은 공개 플래그가 없음: report_blinded 만 해제
+                await coll.update_one(
+                    {"_id": oid},
+                    {"$set": {"report_blinded": False, "updated_at": datetime.now(timezone.utc)}},
+                )
+                resolution = "restored"
+                logger.info("[Club] admin restore club=%s report=%s admin=%s", _short(target_id), _short(report_id), _short(admin_id))
+            else:
+                restored_public = bool(prev.get("is_public", True))
+                await coll.update_one(
+                    {"_id": oid},
+                    {"$set": {"is_public": restored_public, "report_blinded": False,
+                              "updated_at": datetime.now(timezone.utc)}},
+                )
+                if target_type == "track":
+                    await _invalidate_track_caches(target_id)
+                    await _es_reindex_track(oid)
+                resolution = "restored"
+                detail["restored_is_public"] = restored_public
+                logger.info(
+                    "[admin-report] restore ok report=%s type=%s target=%s is_public=%s",
+                    _short(report_id), target_type, _short(target_id), restored_public,
+                )
 
     elif action == "confirm_delete":
         # v138 — 확정 삭제: 대상 생존 시 완전 파기, 자진 삭제 시 판정만.
@@ -1096,6 +1360,7 @@ async def get_user_recent_content(
     user_id: str,
     current_admin=Depends(get_admin_user),
 ):
+    await _log_admin_view(current_admin, "view_user_content", "user", user_id)  # v3.359 열람 기록
     """양면 뷰 우측 — 대상 사용자의 최근 트랙 20건 + 현재 캐릭터 상태.
 
     캐릭터 시트·원본 사진은 존재 여부 + 어드민 프록시 경로(/api/admin/media/...)로
@@ -1193,6 +1458,7 @@ async def get_report_evidence_file(
     current_admin=Depends(get_admin_user),
     conn=Depends(get_pg),
 ):
+    await _log_admin_view(current_admin, "view_report_evidence", "report", report_id, {"idx": idx})  # v3.359
     """어드민 전용 증거 파일 서빙 — evidence.items[idx] (이미지/JSON).
 
     evidence/ 는 공개 프록시·presign 전부 차단되어 있으므로 이 문이 유일한 출구.
@@ -1239,6 +1505,7 @@ async def admin_media_proxy(
     object_name: str,
     current_admin=Depends(get_admin_user),
 ):
+    await _log_admin_view(current_admin, "view_media", "media", object_name)  # v3.359 원본 사진·시트 열람 기록
     """어드민 전용 images 버킷 프록시 — recent-content 의 캐릭터 시트·원본 열람용.
 
     faces/(암호화 얼굴 데이터)는 어드민에게도 원문 노출 금지. 경로 탈출 차단.
@@ -1343,3 +1610,131 @@ async def list_admin_logs(
             "totalPages": math.ceil(total / limit) if limit else 0,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# v3.247 [Club] — 클럽 삭제(maidol_official 요청制, admin 전용)
+# 일반 사용자 삭제 라우트는 계속 없음. hard delete 아님 — 신고 blind 관행(report_blinded)과
+# 동일하게 클럽만 숨기고 멤버십·게시글·플리는 보존한다(restore 로 복구 가능 상태 유지).
+# ---------------------------------------------------------------------------
+
+@router.delete("/clubs/{club_id}")
+async def admin_delete_club(
+    club_id: str,
+    current_admin=Depends(get_admin_user),
+    conn=Depends(get_pg),
+):
+    if not ObjectId.is_valid(club_id):
+        return JSONResponse(status_code=400, content={"error": "유효하지 않은 클럽 ID입니다."})
+
+    mongo = get_mongo()
+    doc = await mongo.clubs.find_one({"_id": ObjectId(club_id)})
+    if not doc:
+        return JSONResponse(status_code=404, content={"error": "클럽을 찾을 수 없습니다."})
+
+    already_blinded = bool(doc.get("report_blinded"))
+    if not already_blinded:
+        await mongo.clubs.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"report_blinded": True, "updated_at": datetime.now(timezone.utc)}},
+        )
+    member_count = await mongo.club_members.count_documents({"club_id": str(doc["_id"])})
+
+    await _log_admin_action(
+        conn, current_admin["id"], "blind_club", "club", club_id,
+        {"name": doc.get("name"), "owner_id": doc.get("owner_id"),
+         "member_count": member_count, "already_blinded": already_blinded},
+    )
+    logger.info(
+        "[Club] admin delete(blind) club=%s admin=%s already=%s members=%d",
+        _short(club_id), _short(current_admin["id"]), already_blinded, member_count,
+    )
+    return {
+        "message": "클럽이 블라인드 처리되었습니다(멤버십·게시글·플레이리스트 보존, 복구 가능).",
+        "club_id": club_id,
+        "name": doc.get("name"),
+        "report_blinded": True,
+        "already_blinded": already_blinded,
+        "member_count": member_count,
+        "hard_deleted": False,
+    }
+
+
+
+# ---------------------------------------------------------------------------
+# v3.359 [Governance] 얼굴 인증 면제 관리 — 종전 DB 직접 등록 → 관리자 API + 감사 기록(admin_logs)
+#   Mongo face_verify_exemptions {user_id, reason, granted_by, created_at, revoked_at?, revoked_by?} 형식 그대로
+#   (판정은 face_verify_service.is_face_verify_exempt — revoked_at 없는 문서 = 면제, 캐시 60초).
+# ---------------------------------------------------------------------------
+class FaceExemptBody(BaseModel):
+    user_id: str
+    reason: str
+
+
+@router.get("/face-exemptions")
+async def list_face_exemptions(current_admin=Depends(get_admin_user), conn=Depends(get_pg)):
+    docs = await get_mongo().face_verify_exemptions.find({}).sort("created_at", -1).to_list(length=200)
+    ids = []
+    for d in docs:
+        try:
+            ids.append(uuid.UUID(str(d.get("user_id"))))
+        except (ValueError, TypeError):
+            pass
+    nick = {}
+    if ids:
+        rows = await conn.fetch("SELECT id, nickname FROM users WHERE id = ANY($1::uuid[])", ids)
+        nick = {str(r["id"]): r["nickname"] for r in rows}
+    out = [{
+        "id": str(d["_id"]), "user_id": d.get("user_id"), "nickname": nick.get(str(d.get("user_id"))),
+        "reason": d.get("reason"), "granted_by": d.get("granted_by"),
+        "created_at": d["created_at"].isoformat() if d.get("created_at") else None,
+        "revoked_at": d["revoked_at"].isoformat() if d.get("revoked_at") else None,
+        "revoked_by": d.get("revoked_by"), "active": not d.get("revoked_at"),
+    } for d in docs]
+    await _log_admin_action(conn, str(current_admin["id"]), "view_face_exemptions", "face_exemption", "list", {"count": len(out)})
+    return {"exemptions": out}
+
+
+@router.post("/face-exemptions")
+async def grant_face_exemption(body: FaceExemptBody, current_admin=Depends(get_admin_user), conn=Depends(get_pg)):
+    try:
+        uid = uuid.UUID(body.user_id.strip())
+    except ValueError:
+        return JSONResponse(status_code=400, content={"error": "유효하지 않은 사용자 ID입니다."})
+    reason = (body.reason or "").strip()
+    if len(reason) < 2:
+        return JSONResponse(status_code=400, content={"error": "면제 사유를 입력해 주세요."})
+    if not await conn.fetchval("SELECT 1 FROM users WHERE id = $1", uid):
+        return JSONResponse(status_code=404, content={"error": "사용자를 찾을 수 없습니다."})
+    col = get_mongo().face_verify_exemptions
+    if await col.find_one({"user_id": str(uid), "revoked_at": {"$exists": False}}):
+        return JSONResponse(status_code=409, content={"error": "이미 면제된 사용자입니다."})
+    now = datetime.now(timezone.utc)
+    res = await col.insert_one({"user_id": str(uid), "reason": reason[:300], "granted_by": str(current_admin["id"]), "created_at": now})
+    await _log_admin_action(conn, str(current_admin["id"]), "face_exempt_grant", "user", str(uid), {"reason": reason[:300]})
+    try:
+        from ..services import face_verify_service as _fv
+        _fv._EXEMPT_CACHE.pop(str(uid), None)
+    except Exception:
+        pass
+    logger.warning("[FaceExempt] granted user=%s by=%s", str(uid)[:8], str(current_admin["id"])[:8])
+    return {"ok": True, "id": str(res.inserted_id)}
+
+
+@router.post("/face-exemptions/{user_id}/revoke")
+async def revoke_face_exemption(user_id: str, current_admin=Depends(get_admin_user), conn=Depends(get_pg)):
+    now = datetime.now(timezone.utc)
+    res = await get_mongo().face_verify_exemptions.update_many(
+        {"user_id": user_id, "revoked_at": {"$exists": False}},
+        {"$set": {"revoked_at": now, "revoked_by": str(current_admin["id"])}},
+    )
+    if not res.modified_count:
+        return JSONResponse(status_code=404, content={"error": "면제 중인 사용자가 아닙니다."})
+    await _log_admin_action(conn, str(current_admin["id"]), "face_exempt_revoke", "user", user_id[:64], None)
+    try:
+        from ..services import face_verify_service as _fv
+        _fv._EXEMPT_CACHE.pop(user_id, None)
+    except Exception:
+        pass
+    logger.warning("[FaceExempt] revoked user=%s by=%s", user_id[:8], str(current_admin["id"])[:8])
+    return {"ok": True, "revoked": res.modified_count}

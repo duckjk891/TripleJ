@@ -42,7 +42,7 @@ async def points_spend(body: SpendBody, user: dict = Depends(get_current_user)):
     logger.info("[points] POST /spend user=%s action=%s cost=%d ref=%s", user_id[:8], action, cost, ref[:12])
     ok = await svc.spend_points(user_id, action, cost, ref)
     if not ok:
-        return JSONResponse(status_code=402, content={"error": "별이 부족합니다."})
+        return JSONResponse(status_code=402, content={"error": "스타가 부족합니다."})
 
     # v212 — extra_slot: 차감 성공 시 실제 슬롯 부여 (기존엔 부여 코드 0 = ⭐만
     # 차감되는 먹튀 버그). grant 실패 시 refund + 500 — 역방향 재발 방지.
@@ -61,7 +61,7 @@ async def points_spend(body: SpendBody, user: dict = Depends(get_current_user)):
             await svc.refund_points(user_id, action, cost, ref)
             return JSONResponse(
                 status_code=500,
-                content={"error": "슬롯 부여에 실패했습니다. 별은 환불되었습니다."},
+                content={"error": "슬롯 부여에 실패했습니다. 스타는 환불되었습니다."},
             )
 
     balance = await svc.get_balance(user_id)

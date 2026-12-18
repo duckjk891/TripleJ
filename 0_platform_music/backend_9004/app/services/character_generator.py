@@ -10,7 +10,9 @@ Two-step process:
 
 import asyncio
 import base64
+import hashlib
 import logging
+import os
 import re
 import time
 from typing import Optional
@@ -19,6 +21,7 @@ import anthropic
 import httpx
 
 from ..config import settings
+from .ai_providers import claude_configured, gemini_post, make_anthropic_client
 
 logger = logging.getLogger(__name__)
 
@@ -840,14 +843,86 @@ Bracelet:
 # 첨부 순서가 바뀌어도 모델이 라벨로 식별한다. 결과 의미는 기존 16종과 동등.
 
 
+# v3.429 (대표 확정 11-17) — 사진으로 만들 때도 사용자가 고른 성별·체형은 고른 대로.
+# 세빈 사례: 여성 사진 + 성별 남성 + 체형 근육질 → 여성으로 생성됨(사진 고정 조항이 이김).
+# 이목구비·피부 톤 등 식별 특징은 계속 사진을 따른다. 성별·체형 답이 없으면 출력 불변.
+_GENDER_MAP = {"남성": "남성", "남자": "남성", "여성": "여성", "여자": "여성"}
+_APP_PHOTO_KEEP_LINE = "【필수 유지】 얼굴 인상·체형은 첨부된 사용자 사진을 따라 그리세요."
+_APP_PHOTO_KEEP_LINE_V3429 = "【필수 유지】 얼굴 인상(이목구비)은 첨부된 사용자 사진을 따르되, 성별·체형은 위 캐릭터 컨셉대로 그리세요."
+
+
+def _chosen_gender(text: str):
+    # 컨셉 답변("이름은 X, 성별은 남성, ...")에서만 — 앱 문구 "얼굴 인상·체형은 ..." 오인 방지
+    m = re.search(r"(?:^|, |: )성별은\s*(남성|여성|남자|여자)", text or "", re.M)
+    return _GENDER_MAP[m.group(1)] if m else None
+
+
+def _chosen_body(text: str):
+    m = re.search(r"(?:^|, |: )체형은\s*(.+?)(?=,\s*(?:키는|분위기는)|\n|$)", text or "", re.M)
+    if not m:
+        return None
+    b = m.group(1).strip().strip(",").strip()
+    return b[:40] or None
+
+
+def _gender_body_step1_clause(text: str) -> str:
+    g, b = _chosen_gender(text), _chosen_body(text)
+    out = []
+    if b:
+        out.append(
+            "[체형 지정 — 최우선] 사용자가 캐릭터 체형을 '{b}'(으)로 지정했다. [인물 사진] 속 체형과 다르더라도"
+            " 결과 캐릭터의 몸은 반드시 '{b}'(으)로 그린다 — 어깨 폭·팔뚝·가슴·허리·다리 굵기와 옷 핏에서"
+            " '{b}'이(가) 한눈에 드러나야 한다. '체형은 항상 사진을 따른다' 조항보다 이 지정이 우선한다."
+            " [고정 요소]에 '체형: {b}'을 명시하라.".format(b=b)
+        )
+    if g:
+        out.append(
+            "[성별 지정 — 최우선] 사용자가 캐릭터 성별을 '{g}'으로 지정했다. [인물 사진] 속 인물의 성별과"
+            " 다르더라도 결과 캐릭터는 반드시 {g}으로 그린다 — 골격·턱선·목·어깨·체형·헤어·옷 핏까지"
+            " {g}으로 자연스럽게 바꾼다. 이 경우 '얼굴형·이목구비·체형은 항상 사진을 따른다' 조항보다"
+            " 성별 지정이 우선한다. 단, 사진 인물의 식별 특징(눈매 모양, 눈썹 결, 코·입의 비율, 얼굴의 기본 인상,"
+            " 피부 톤, 점·주근깨)은 {g}으로 바꾼 얼굴에 그대로 옮겨 '이 사람이 {g}이라면'처럼 보이게 하라."
+            " [고정 요소]에 '성별: {g}'을 맨 앞에 명시하라.".format(g=g)
+        )
+    return " ".join(out)
+
+
+def _gender_body_image_prefix(text: str) -> str:
+    g, b = _chosen_gender(text), _chosen_body(text)
+    out = ""
+    if g:
+        out += (
+            "GENDER OVERRIDE(최우선): 이 캐릭터의 성별은 {g}이다. [인물 사진] 속 인물의 성별이 달라도 반드시 {g}으로 그려라."
+            " 아래의 '참조 사진과 동일한 외모' 요구는 성별을 제외한 식별 특징(눈매·눈썹·코·입 비율·피부 톤·점)에 적용된다.\n\n"
+        ).format(g=g)
+    if b:
+        out = (
+            "BODY OVERRIDE(최우선): 이 캐릭터의 체형은 '{b}'이다. [인물 사진]의 체형이 달라도 반드시 '{b}'(으)로 그려라"
+            " — 어깨·팔·가슴·허리·다리와 옷 핏에서 분명히 보이게.\n\n"
+        ).format(b=b) + out
+    return out
+
+
+def _soften_app_photo_keep_line(text: str) -> str:
+    """앱 의상 설명의 '얼굴 인상·체형은 사진대로' 문구를, 성별·체형을 고른 경우에만 완화(모든 앱 버전 대응)."""
+    if text and (_chosen_gender(text) or _chosen_body(text)) and _APP_PHOTO_KEEP_LINE in text:
+        return text.replace(_APP_PHOTO_KEEP_LINE, _APP_PHOTO_KEEP_LINE_V3429)
+    return text
+
+
 def _build_step1_answer(
     has_top: bool,
     has_bottom: bool,
     has_shoes: bool,
     user_text: str = "",
     has_photo: bool = True,
+    photo_identity_lock: bool = False,
 ) -> str:
     """Assemble the STEP 1 user-answer text dynamically from item selection.
+
+    v3.227 (H-2) — photo_identity_lock=True(실사 gpt_image_2 경로 전용)이면 사용자 텍스트
+    우선 조항을 "명시적으로 바꾸라고 한 항목만 텍스트 우선, 얼굴형·이목구비·피부 특징은
+    항상 사진" 으로 바꾼다. 기본값 False 는 기존 출력과 byte-identical(nb_pro·가상화 불변).
 
     - Base (has_photo=True): analyze the [인물 사진] (person photo) reference for
       appearance. `user_text` is appended as the highest-priority instruction.
@@ -935,11 +1010,25 @@ def _build_step1_answer(
     else:
         parts.append("신발은 [사용자 외모 설명]에 언급되면 반영, 없으면 자유 생성하라.")
 
-    if text and has_photo:
+    if text and has_photo and photo_identity_lock:
+        # v3.227 (H-2) — 텍스트가 사진을 덮어쓰지 않게: 명시적 변경 요청 항목만 텍스트 우선.
+        parts.append(
+            "추가로 사용자가 명시한 요청을 반영하라: 「{}」"
+            " 단, 사용자가 명시적으로 바꾸라고 한 항목(예: 헤어스타일·머리 길이/색, 의상)만"
+            " 설명을 우선하고, 얼굴형·이목구비(눈·코·입·눈썹의 모양과 비율)·피부 특징·체형은"
+            " 설명과 관계없이 항상 [인물 사진]을 따른다. 설명이 사진 속 외모를 단순히 묘사한"
+            " 것이면(예: '둥근 얼굴', '긴 생머리') 사진에서 관찰한 사실을 우선하라.".format(text)
+        )
+    elif text and has_photo:
         parts.append(
             "추가로 사용자가 명시한 특징을 최우선 반영하라: 「{}」"
             " 사용자 설명과 사진이 충돌하면 사용자 설명을 우선하라.".format(text)
         )
+
+    if text and has_photo:
+        gb = _gender_body_step1_clause(text)
+        if gb:
+            parts.append(gb)
 
     return " ".join(parts)
 
@@ -1029,9 +1118,7 @@ _claude_text_client: Optional[anthropic.AsyncAnthropic] = None
 def _get_claude_text_client() -> anthropic.AsyncAnthropic:
     global _claude_text_client
     if _claude_text_client is None:
-        _claude_text_client = anthropic.AsyncAnthropic(
-            api_key=settings.anthropic_api_key
-        )
+        _claude_text_client = make_anthropic_client()
     return _claude_text_client
 
 
@@ -1141,7 +1228,7 @@ async def _call_text_backend(prompt: str, image_parts: list) -> str:
     2026-09-01 Gemini 503 실사고가 있어 동일 구조를 이식하되 폴백을 남긴다
     (Gemini 경로는 v224 재시도 내장).
     """
-    if settings.anthropic_api_key:
+    if claude_configured():
         try:
             return await _call_claude_text(prompt, image_parts)
         except Exception as e:  # noqa: BLE001 — 어떤 실패든 Gemini 로 폴백
@@ -1178,9 +1265,9 @@ async def _call_gemini_text(prompt: str, image_parts: list) -> str:
     for attempt in range(3):
         try:
             async with httpx.AsyncClient(timeout=120.0) as client:
-                resp = await client.post(
-                    GEMINI_TEXT_API_URL,
-                    params={"key": settings.google_api_key},
+                resp = await gemini_post(
+                    client,
+                    GEMINI_TEXT_API_URL, retry=False, priority=True,
                     json=payload,
                 )
             if resp.status_code == 200:
@@ -1218,8 +1305,159 @@ async def _call_gemini_text(prompt: str, image_parts: list) -> str:
     raise ValueError("No text in Gemini text response")
 
 
+# ── v3.227 (H-2) gpt_image_2 참조 인덱스 맵 ──────────────────────────────────
+# OpenAI images/edits 는 텍스트 파트 없이 이미지 배열만 받으므로 `_build_inline_images`
+# 의 역할 라벨("[인물 사진]:" 등)이 사라진다 → 모델이 어느 이미지가 얼굴인지 모른다.
+# 공식 가이드("Reference each input by index and description — Image 1: … Image 2: …",
+# "Preserve … exact likeness … lock what must not change")에 따라 라벨을 번호 맵으로
+# 바꿔 프롬프트 맨 앞에 붙인다. input_fidelity 는 gpt-image-2 가 지원하지 않아(400
+# invalid_input_fidelity_model) 쓰지 않는다 — openai_image.py 주석 참조.
+# 환경변수 CHAR_GPT_REF_INDEX=0 이면 v3.226 동작(맵 없음)으로 되돌린다(재빌드 없이 컨테이너 재생성).
+GPT_REF_INDEX_ENABLED = os.getenv("CHAR_GPT_REF_INDEX", "1").strip() not in ("0", "false", "off")
+
+_REF_ROLE_BY_LABEL = {
+    "[인물 사진]:": "photo",
+    "[상의 참조]:": "top",
+    "[하의 참조]:": "bottom",
+    "[신발 참조]:": "shoes",
+    "[화풍 참조]:": "style",
+    # v3.329 — 가방·모자 제품 사진, 옷 갈아입히기의 현재 시트(머리 유지 기준)
+    "[가방 참조]:": "bag",
+    "[모자 참조]:": "hat",
+    "[현재 시트]:": "current_sheet",
+}
+_REF_ROLE_DESC = {
+    "photo": (
+        "[인물 사진] — 이 캐릭터의 얼굴 정체성 기준(identity reference). 이 인물의 얼굴형·"
+        "이목구비(눈·코·입·눈썹의 모양과 비율)·피부 톤과 특징·체형은 항상 그대로 유지한다. "
+        "헤어(길이·색·스타일)도 기본적으로 이 사진을 따르되, 사용자가 헤어를 명시적으로 바꿔 "
+        "달라고 한 경우에만 그 요청을 따른다. 의상은 이 사진이 아니라 아래 의상 참조를 따른다."
+    ),
+    "top": "[상의 참조] — 상의 의류만 참조(색·패턴·로고·핏·디테일). 이 이미지의 인물·얼굴은 무시.",
+    "bottom": "[하의 참조] — 하의 의류만 참조(색·소재·실루엣·기장·디테일). 이 이미지의 인물·얼굴은 무시.",
+    "shoes": "[신발 참조] — 신발만 참조(색 조합·소재·밑창·로고). 이 이미지의 인물·얼굴은 무시.",
+    "style": "[화풍 참조] — 화풍(그림체)만 참조. 이 이미지의 인물·얼굴은 무시.",
+    "bag": "[가방 참조] — 가방만 참조(색·일러스트/프린트 도안·소재·형태·로고). 이 이미지의 인물·배경은 무시.",
+    "hat": "[모자 참조] — 모자만 참조(색·형태·소재·로고·자수). 이 이미지의 인물·얼굴은 무시.",
+    "current_sheet": (
+        "[현재 시트] — 이 아티스트의 지금 캐릭터 시트. 헤어(길이·색·스타일·앞머리)와 문신 등 이번에 "
+        "바꾸라고 하지 않은 외형은 이 이미지를 그대로 따른다. 얼굴 정체성은 Image 1을 따르고, "
+        "이 이미지 속 기존 의상은 이번에 지정한 의상으로 교체한다."
+    ),
+}
+
+# v3.329 — 옷 갈아입히기(현재 시트 첨부) 전용: 사진은 얼굴 기준만, 헤어는 현재 시트(재히 10-07 — 꾸미기 후
+# 머리가 원본 사진 머리로 바뀜). 현재 시트가 없으면 기존 _REF_ROLE_DESC["photo"]·_GPT_IDENTITY_LOCK 그대로.
+_REF_ROLE_DESC_PHOTO_FACE_ONLY = (
+    "[인물 사진] — 이 캐릭터의 얼굴 정체성 기준(identity reference). 이 인물의 얼굴형·"
+    "이목구비(눈·코·입·눈썹의 모양과 비율)·피부 톤과 특징·체형은 항상 그대로 유지한다. "
+    "헤어는 이 사진이 아니라 [현재 시트]를 따른다. 의상은 이 사진이 아니라 아래 의상 참조를 따른다."
+)
+_GPT_IDENTITY_LOCK_SHEET_HAIR = (
+    "IDENTITY LOCK: Always preserve the exact likeness of the person in Image 1 — face shape, "
+    "facial features and their proportions, skin tone and skin marks, and body proportions. "
+    "These never change, regardless of the text. HAIR: keep the hairstyle (length, color, style, bangs) "
+    "exactly as drawn in Image {sheet} (the current character sheet), NOT the hair in Image 1; change the hair "
+    "ONLY if the user text explicitly asks. Do not beautify, idealize, slim, or age-shift the face. "
+    "Replace only the clothing (with the referenced garments when provided) as instructed. 요약: 얼굴은 "
+    "Image 1, 헤어는 Image {sheet}(현재 시트) 그대로."
+)
+_EXTRA_REF_LABEL = {"bag": "[가방 참조]:", "hat": "[모자 참조]:", "current_sheet": "[현재 시트]:"}
+
+
+def _append_extra_refs(image_parts: list, extra_refs) -> list:
+    """v3.329 — (role, bytes, mime) 목록을 라벨 파트와 함께 뒤에 붙인다. 반환: 실제 붙인 role 목록."""
+    added = []
+    for role, data, mime in extra_refs or []:
+        label = _EXTRA_REF_LABEL.get(role)
+        if not label or not data:
+            continue
+        image_parts.append({"text": label})
+        image_parts.append({"inlineData": {
+            "mimeType": mime or "image/jpeg",
+            "data": base64.b64encode(data).decode("utf-8"),
+        }})
+        added.append(role)
+    return added
+
+
+def _extra_ref_notes(roles: list) -> str:
+    """v3.329 — 붙인 추가 참조에 대한 지시문(없으면 빈 문자열 → 기존 프롬프트 byte-identical)."""
+    notes = []
+    acc = [r for r in ("bag", "hat") if r in roles]
+    if acc:
+        labels = "/".join("[가방 참조]" if r == "bag" else "[모자 참조]" for r in acc)
+        notes.append(
+            "{} 라벨 이미지가 첨부되었다 — 해당 가방/모자는 참조 제품과 동일하게(색상·일러스트/프린트 도안의 "
+            "형태·색·위치·소재·형태·로고) 재현하라. 이름만 보고 다른 색·무지 제품으로 바꾸거나 단순화하지 말 것.".format(labels)
+        )
+    if "current_sheet" in roles:
+        notes.append(
+            "헤어 예외(최우선): [현재 시트] 이미지가 첨부되었다 — 머리 모양·길이·색·앞머리와 문신은 [인물 사진]이 "
+            "아니라 [현재 시트]에 그려진 그대로 유지하라. 얼굴 정체성(얼굴형·이목구비·피부·체형)만 [인물 사진]을 따르고, "
+            "[현재 시트] 속 기존 의상은 무시하고 이번에 지정한 의상으로 교체하라."
+        )
+    return " ".join(notes)
+_GPT_IDENTITY_LOCK = (
+    "IDENTITY LOCK: Always preserve the exact likeness of the person in Image 1 — face shape, "
+    "facial features and their proportions, skin tone and skin marks, and body proportions. "
+    "These never change, regardless of the text. Keep the hairstyle (length, color, style) from "
+    "Image 1 by default; change the hair ONLY if the user text explicitly asks to change it, and "
+    "then change only what was asked. Do not beautify, idealize, slim, or age-shift the face. "
+    "Replace only the clothing (with the referenced garments when provided), pose, background and "
+    "sheet layout as instructed. 요약: 얼굴형·이목구비·피부 특징·체형은 항상 Image 1, 헤어는 "
+    "사용자가 명시적으로 바꿔 달라고 한 경우에만 텍스트를 따르고 그 외에는 Image 1을 따른다."
+)
+
+
+def _gpt_ref_roles(image_parts: list) -> list:
+    """image_parts(라벨 텍스트 + inlineData 교차)에서 이미지 순서대로 역할 목록을 뽑는다."""
+    roles: list = []
+    pending = None
+    for part in image_parts or []:
+        if not isinstance(part, dict):
+            continue
+        if part.get("text"):
+            pending = _REF_ROLE_BY_LABEL.get(part["text"].strip(), "ref")
+            continue
+        inline = part.get("inlineData")
+        if inline and inline.get("data"):
+            roles.append(pending or "ref")
+            pending = None
+    return roles
+
+
+def _build_gpt_indexed_prompt(prompt: str, roles: list) -> str:
+    """번호 인덱스 맵 + 시스템 지시 + identity lock 을 프롬프트 앞에 붙인다."""
+    lines = []
+    sheet_idx = (roles.index("current_sheet") + 1) if "current_sheet" in roles else None
+    for i, role in enumerate(roles, start=1):
+        desc = _REF_ROLE_DESC.get(role, "참조 이미지")
+        if role == "photo" and sheet_idx:
+            desc = _REF_ROLE_DESC_PHOTO_FACE_ONLY
+        lines.append("Image {}: {}".format(i, desc))
+    head = [
+        "[SYSTEM] " + CHARACTER_SYSTEM_INSTRUCTION,
+        "",
+        "=== 첨부 이미지 인덱스 (첨부 순서 = 번호) ===",
+        *lines,
+    ]
+    if roles and roles[0] == "photo":
+        head += ["", _GPT_IDENTITY_LOCK_SHEET_HAIR.format(sheet=sheet_idx) if sheet_idx else _GPT_IDENTITY_LOCK]
+    # Step B 문구의 라벨 참조를 번호로 치환(라벨 텍스트는 edits API 로 전달되지 않음).
+    body = prompt
+    if roles and roles[0] == "photo":
+        body = body.replace("[인물 사진] 라벨이 붙은 이미지는", "Image 1([인물 사진])은")
+    for i, role in enumerate(roles, start=1):
+        label = {"top": "[상의 참조]", "bottom": "[하의 참조]", "shoes": "[신발 참조]",
+                 "bag": "[가방 참조]", "hat": "[모자 참조]", "current_sheet": "[현재 시트]"}.get(role)
+        if label:
+            body = body.replace(label, "Image {}({})".format(i, label))
+    return "\n".join(head) + "\n\n" + body
+
+
 async def _call_image_backend(
-    prompt: str, image_parts: list, image_model: str = "nb_pro"
+    prompt: str, image_parts: list, image_model: str = "nb_pro", ref_index: bool = False
 ) -> bytes:
     """v55: Dispatch Step B image generation across model backends.
 
@@ -1228,10 +1466,14 @@ async def _call_image_backend(
         behavior bit-for-bit (delegates to `_call_gemini_image`).
       - "gpt_image_2": OpenAI GPT Image 2 — converts `image_parts` (Gemini
         inlineData dicts) back to raw bytes and calls `openai_image.generate_image`.
+
+    v3.227 (H-2): ref_index=True(실사 시트 생성 전용) + gpt_image_2 이면 라벨을
+    "Image N: …" 번호 맵으로 바꿔 프롬프트 앞에 붙이고 시스템 지시·identity lock 을 합친다.
+    refine·가상화·nb_pro 경로는 ref_index=False → 기존과 동일.
     """
     logger.info("[CharGen] image_model=%s parts=%d", image_model, len(image_parts))
     if image_model == "gpt_image_2":
-        from .openai_image import generate_image
+        from .openai_image import generate_image, sniff_image_mime
 
         ref_bytes: list = []
         for part in image_parts or []:
@@ -1242,6 +1484,21 @@ async def _call_image_backend(
                     ref_bytes.append(base64.b64decode(data_b64))
                 except Exception:
                     continue
+        if ref_index and GPT_REF_INDEX_ENABLED:
+            roles = _gpt_ref_roles(image_parts)
+            if len(roles) != len(ref_bytes):
+                # 디코딩 실패 등으로 순서 대응이 깨지면 맵을 붙이지 않는다(잘못된 번호 방지).
+                logger.warning(
+                    "[CharGen] gpt ref index skipped roles=%d refs=%d", len(roles), len(ref_bytes)
+                )
+            else:
+                # 얼굴 사진은 반드시 1번 — _build_inline_images 가 사진을 첫 파트로 넣는다.
+                assert "photo" not in roles or roles[0] == "photo", "photo must be Image 1"
+                prompt = _build_gpt_indexed_prompt(prompt, roles)
+                logger.info(
+                    "[CharGen] gpt refs=%s mimes=%s prompt_len=%d",
+                    roles, [sniff_image_mime(b) or "?" for b in ref_bytes], len(prompt),
+                )
         return await generate_image(prompt=prompt, ref_images=ref_bytes)
 
     # default — nb_pro
@@ -1270,9 +1527,9 @@ async def _call_gemini_image(prompt: str, image_parts: list) -> bytes:
     for attempt in range(3):
         try:
             async with httpx.AsyncClient(timeout=180.0) as client:
-                resp = await client.post(
-                    GEMINI_IMAGE_API_URL,
-                    params={"key": settings.google_api_key},
+                resp = await gemini_post(
+                    client,
+                    GEMINI_IMAGE_API_URL, retry=False, priority=True,
                     json=payload,
                 )
             if resp.status_code == 200:
@@ -1325,6 +1582,7 @@ async def generate_character_sheet(
     shoes_mime: str = None,
     user_text: str = "",
     image_model: str = "nb_pro",
+    extra_refs: list = None,
 ) -> bytes:
     """Generate photorealistic character sheet from reference photo.
 
@@ -1344,6 +1602,13 @@ async def generate_character_sheet(
     """
     has_photo = bool(photo_bytes)
     photo_b64 = base64.b64encode(photo_bytes).decode("utf-8") if has_photo else None
+    if has_photo:
+        user_text = _soften_app_photo_keep_line(user_text)
+
+    # v3.227 (H-2) — gpt_image_2 실사 경로 전용 얼굴 동일성 강화(번호 인덱스·identity lock·
+    # 텍스트 우선 조항 수정). nb_pro 경로는 프롬프트 byte-identical 유지.
+    gpt_lock = image_model == "gpt_image_2" and GPT_REF_INDEX_ENABLED
+    _log_user_text_stats(user_text, has_photo, image_model, gpt_lock)
 
     # Dynamically assemble STEP 1 answer from item selection + user_text
     # (role labels only — no attachment ordinals).
@@ -1353,6 +1618,7 @@ async def generate_character_sheet(
         has_shoes=bool(shoes_bytes),
         user_text=user_text,
         has_photo=has_photo,
+        photo_identity_lock=gpt_lock,
     )
 
     # Build inline image parts (role-labeled photo + any outfit images)
@@ -1362,9 +1628,15 @@ async def generate_character_sheet(
         bottom_bytes, bottom_mime,
         shoes_bytes, shoes_mime,
     )
+    # v3.329 — 가방/모자/현재 시트 추가 참조(없으면 기존과 동일)
+    extra_roles = _append_extra_refs(image_parts, extra_refs) if has_photo else _append_extra_refs(
+        image_parts, [r for r in (extra_refs or []) if r[0] != "current_sheet"])
+    extra_note = _extra_ref_notes(extra_roles)
+    if extra_note:
+        step1_answer = step1_answer + " " + extra_note
     logger.info(
-        "[CharGen] items=top:%s/bottom:%s/shoes:%s text=%s photo=%s parts=%d",
-        bool(top_bytes), bool(bottom_bytes), bool(shoes_bytes),
+        "[CharGen] items=top:%s/bottom:%s/shoes:%s extra=%s text=%s photo=%s parts=%d",
+        bool(top_bytes), bool(bottom_bytes), bool(shoes_bytes), extra_roles,
         bool(user_text), has_photo, len(image_parts),
     )
 
@@ -1415,10 +1687,12 @@ async def generate_character_sheet(
             "로고·프린팅은 참조의 것을 그대로 복제하라: 텍스트는 정확한 철자·서체 느낌으로, "
             "그래픽은 동일한 도안·크기·위치로. 임의 대체·창작 금지, 참조에 없는 로고 추가 금지. "
             "도안 개수·배치도 참조와 동일하게 — 단일 도안을 반복 패턴으로 늘리지 말 것 "
-            "(상의·하의·신발 동일 적용).\n\n"
-            "=== 캐릭터 시트 프롬프트 ===\n\n"
+            "(상의·하의·신발 동일 적용).\n"
+            + (extra_note + "\n" if extra_note else "")
+            + "\n=== 캐릭터 시트 프롬프트 ===\n\n"
             "{}"
         ).format(sheet_prompt_text)
+        step_b_prompt = _gender_body_image_prefix(user_text) + step_b_prompt
     else:
         # v161 — 텍스트-only: 인물 참조 사진 없음. 시트 프롬프트(STEP 1 사용자 외모
         # 설명 기반)가 유일한 외모 기준.
@@ -1426,8 +1700,9 @@ async def generate_character_sheet(
             "아래의 캐릭터 시트 프롬프트를 기반으로 캐릭터 시트 이미지를 생성하라.\n"
             "이번 생성에는 인물 참조 사진이 없다. 캐릭터의 외모 정체성은 아래 캐릭터 시트 "
             "프롬프트(사용자 외모 설명 기반)에 명시된 특징을 유일한 기준으로 삼아 "
-            "4개 섹션 모두에서 일관되게 그려야 한다.\n\n"
-            "=== 캐릭터 시트 프롬프트 ===\n\n"
+            "4개 섹션 모두에서 일관되게 그려야 한다.\n"
+            + (extra_note + "\n" if extra_note else "")
+            + "\n=== 캐릭터 시트 프롬프트 ===\n\n"
             "{}"
         ).format(sheet_prompt_text)
 
@@ -1436,11 +1711,31 @@ async def generate_character_sheet(
         image_model,
     )
     image_bytes = await _call_image_backend(
-        step_b_prompt, image_parts, image_model=image_model
+        step_b_prompt, image_parts, image_model=image_model, ref_index=gpt_lock
     )
     logger.info("Step B complete. Generated image size: %d bytes", len(image_bytes))
 
     return image_bytes
+
+
+_HAIR_KW = ("머리", "헤어", "단발", "장발", "생머리", "웨이브", "펌", "앞머리", "포니테일", "묶", "염색", "hair")
+_FACE_KW = ("얼굴", "눈", "코", "입술", "턱", "광대", "갸름", "둥근", "피부", "주근깨", "쌍꺼풀", "face")
+
+
+def _log_user_text_stats(user_text: str, has_photo: bool, image_model: str, gpt_lock: bool) -> None:
+    """v3.227 — 사용자 텍스트 관측(원문 미기록): 길이·헤어/얼굴 키워드 유무·sha256 앞 8자."""
+    try:
+        t = (user_text or "").strip()
+        low = t.lower()
+        hair = [k for k in _HAIR_KW if k in low][:4]
+        face = [k for k in _FACE_KW if k in low][:4]
+        sha8 = hashlib.sha256(t.encode("utf-8")).hexdigest()[:8] if t else "-"
+        logger.info(
+            "[CharGen] user_text chars=%d hair_kw=%s face_kw=%s sha8=%s photo=%s model=%s id_lock=%s",
+            len(t), hair, face, sha8, has_photo, image_model, gpt_lock,
+        )
+    except Exception:  # noqa: BLE001 — 관측 실패가 생성을 막지 않음
+        pass
 
 
 async def generate_character_sheet_cartoon(
@@ -1457,6 +1752,7 @@ async def generate_character_sheet_cartoon(
     art_style_label: str = "Korean webtoon style",
     style_ref_bytes: bytes = None,
     style_ref_mime: str = None,
+    extra_refs: list = None,
 ) -> bytes:
     """Generate a CARTOON / illustration-style character sheet (가상화).
 
@@ -1499,6 +1795,11 @@ async def generate_character_sheet_cartoon(
         bottom_bytes, bottom_mime,
         shoes_bytes, shoes_mime,
     )
+    # v3.329 — 가방/모자 참조(가상은 저장 시트가 기준 이미지라 current_sheet 미사용)
+    extra_roles = _append_extra_refs(image_parts, [r for r in (extra_refs or []) if r[0] != "current_sheet"])
+    extra_note = _extra_ref_notes(extra_roles)
+    if extra_note:
+        step1_answer = step1_answer + " " + extra_note
     has_style_ref = bool(style_ref_bytes)
     if has_style_ref:
         image_parts.append({"text": "[화풍 참조]:"})
@@ -1553,7 +1854,7 @@ async def generate_character_sheet_cartoon(
     style_ref_note = (
         " [화풍 참조] 라벨 이미지가 화풍 reference 이미지다 — 이 스타일을 충실히 따르라."
         if has_style_ref else ""
-    )
+    ) + (" " + extra_note if extra_note else "")
     if has_photo:
         step_b_prompt = (
             "아래의 캐릭터 시트 프롬프트를 기반으로 그림/만화 화풍 캐릭터 시트 이미지를 생성하라.\n"

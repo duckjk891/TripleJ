@@ -145,6 +145,8 @@ async def get_cs_messages(
     conn=Depends(get_pg),
 ):
     """공식 계정 대화의 메시지 조회 (me=official, 참여 검증 후)."""
+    from .admin import _log_admin_view
+    await _log_admin_view(current_user, "view_cs_messages", "dm_conversation", cid)  # v3.359 열람 기록(상담 대화)
     admin_tag = str(current_user["id"])[:8]
     logger.info("[admin-cs] cid=%s admin=%s get messages", _short(cid), admin_tag)
     try:
@@ -152,6 +154,30 @@ async def get_cs_messages(
         mongo = get_mongo()
         await _assert_official_conversation(mongo, cid, official_id, admin_tag)
         items = await dm_service.get_messages(mongo, cid, official_id, before=before, limit=limit)
+        # 사용자가 보낸 메시지의 접속 기기(dm.py client_info) — 관리자 응답에만 동봉
+        try:
+            from bson import ObjectId as _Oid
+            oids = [_Oid(m["id"]) for m in items if m.get("id") and _Oid.is_valid(m["id"])]
+            if oids:
+                raw = {
+                    str(d["_id"]): d
+                    async for d in mongo.dm_messages.find({"_id": {"$in": oids}, "client": {"$exists": True}}, {"client": 1, "created_at": 1})
+                }
+                clients = {k: d.get("client") for k, d in raw.items()}
+                from .analytics import latest_app_version
+                for m in items:
+                    c = clients.get(m.get("id"))
+                    if not c:
+                        continue
+                    if c.get("platform") in ("ios", "android") and not c.get("app_version"):
+                        # 10-28 기록분은 버전 없음 — 보낸 시각 직전 분석 이벤트의 앱 버전으로 보충(저장은 안 함)
+                        before = raw[m["id"]].get("created_at")
+                        if getattr(before, "tzinfo", None):
+                            before = before.astimezone(_tz.utc).replace(tzinfo=None)
+                        c = {**c, "app_version": await latest_app_version(mongo, m.get("sender_id"), c["platform"], before)}
+                    m["client"] = c
+        except Exception:
+            logger.warning("[admin-cs] client info attach failed cid=%s", _short(cid), exc_info=True)
         return {"messages": items}
     except HTTPException:
         raise
@@ -176,6 +202,12 @@ async def reply_cs_conversation(
         await _assert_official_conversation(mongo, cid, official_id, admin_tag)
         message = await dm_service.send_message(conn, mongo, official_id, cid, body.text)
         logger.info("[admin-cs] cid=%s admin=%s reply sent", _short(cid), admin_tag)
+        # v3.282 — CS 워커 케이스 상태 전이(열린 케이스 → admin_answered). 실패해도 답장 응답 유지.
+        try:
+            from ..services import cs_worker
+            await cs_worker.on_admin_reply(mongo, cid, str(current_user["id"]), message.get("id"))
+        except Exception:
+            logger.warning("[admin-cs] cs case hook failed cid=%s admin=%s", _short(cid), admin_tag, exc_info=True)
         return {"message": message}
     except HTTPException:
         raise
@@ -581,3 +613,207 @@ async def send_cs_direct(
         int(result.get("requested", 0)), int(result.get("sent", 0)), int(result.get("failed", 0)),
     )
     return result
+
+
+# ---------------------------------------------------------------------------
+# v3.282 CS 전용 AI 워커 — 관리자 큐(cs_cases) · 운영 스위치
+#   케이스 = 사용자 문의 묶음 1건(services/cs_worker.py). 상태 processing|ai_answered|needs_admin|
+#   admin_answered|closed. 관리자 답장은 기존 POST /conversations/{cid}/reply 를 그대로 쓰고
+#   (훅이 admin_answered 로 전이), 여기서는 조회·종결·모드 전환만. 본문 원문 미로그.
+# ---------------------------------------------------------------------------
+from datetime import datetime as _dt, timezone as _tz
+from typing import Optional as _Optional
+
+from bson import ObjectId as _ObjectId
+
+
+class CaseCloseBody(BaseModel):
+    note: _Optional[str] = None
+
+
+class WorkerModeBody(BaseModel):
+    mode: _Optional[str] = None  # off|shadow|auto, null/"" = override 해제(.env 기본값)
+
+
+def _case_oid(case_id: str):
+    try:
+        return _ObjectId(str(case_id))
+    except Exception:
+        return None
+
+
+@router.get("/cases")
+async def list_cs_cases(
+    status: str = None,
+    conversation_id: str = None,
+    user_id: str = None,
+    page: int = 1,
+    limit: int = 20,
+    current_user=Depends(get_admin_user),
+    conn=Depends(get_pg),
+):
+    """AI 워커 케이스 목록(최신순) + 상태별 건수. status 는 쉼표로 여러 개 가능(예: needs_admin,ai_answered)."""
+    from ..services import cs_worker
+
+    admin_tag = str(current_user["id"])[:8]
+    try:
+        page = max(1, int(page))
+    except (ValueError, TypeError):
+        page = 1
+    try:
+        limit = max(1, min(int(limit), MAX_PAGE_LIMIT))
+    except (ValueError, TypeError):
+        limit = 20
+    statuses = [x.strip() for x in (status or "").split(",") if x.strip()]
+    if any(x not in cs_worker.CASE_STATUSES for x in statuses):
+        return JSONResponse(status_code=400, content={"error": "상태 값이 올바르지 않습니다."})
+    flt = {}
+    if statuses:
+        flt["status"] = statuses[0] if len(statuses) == 1 else {"$in": statuses}
+    if conversation_id:
+        flt["conversation_id"] = str(conversation_id)
+    if user_id:
+        flt["user_id"] = str(user_id)
+    logger.info("[admin-cs] cases list admin=%s status=%s page=%d", admin_tag, ",".join(statuses) or "*", page)
+    try:
+        mongo = get_mongo()
+        await cs_worker.ensure_cs_indexes(mongo)
+        coll = mongo[cs_worker.CASES]
+        total = await coll.count_documents(flt)
+        docs = await coll.find(flt).sort("created_at", -1).skip((page - 1) * limit).limit(limit).to_list(length=limit)
+        users = await dm_service.hydrate_users(conn, [d.get("user_id") for d in docs])
+        cases = []
+        for d in docs:
+            c = cs_worker.serialize_case(d)
+            c["user"] = users.get(d.get("user_id")) or {"id": d.get("user_id"), "nickname": None,
+                                                          "profile_image": None, "code": None}
+            cases.append(c)
+        counts = {}
+        for st in cs_worker.CASE_STATUSES:
+            counts[st] = await coll.count_documents({"status": st})
+        return {
+            "cases": cases,
+            "counts": counts,
+            "pagination": {"page": page, "limit": limit, "total": total,
+                           "pages": (total + limit - 1) // limit if limit else 0},
+        }
+    except Exception:
+        logger.exception("[admin-cs] cases list failed admin=%s", admin_tag)
+        return JSONResponse(status_code=500, content={"error": "케이스 목록을 불러올 수 없습니다."})
+
+
+@router.get("/cases/{case_id}")
+async def get_cs_case(case_id: str, current_user=Depends(get_admin_user), conn=Depends(get_pg)):
+    """케이스 상세 — AI 초안(ai_reply: LLM 원문 초안, ai_reply_final: 발송(후보) 문구) + 묶인 사용자 메시지."""
+    from ..services import cs_worker
+    from .admin import _log_admin_view
+    await _log_admin_view(current_user, "view_cs_case", "cs_case", case_id)  # v3.359 열람 기록
+
+    admin_tag = str(current_user["id"])[:8]
+    oid = _case_oid(case_id)
+    if oid is None:
+        return JSONResponse(status_code=404, content={"error": "케이스를 찾을 수 없습니다."})
+    try:
+        mongo = get_mongo()
+        doc = await mongo[cs_worker.CASES].find_one({"_id": oid})
+        if not doc:
+            return JSONResponse(status_code=404, content={"error": "케이스를 찾을 수 없습니다."})
+        ids = [x for x in (_case_oid(m) for m in doc.get("message_ids") or []) if x is not None]
+        msgs = await mongo.dm_messages.find({"_id": {"$in": ids}}).sort("created_at", 1).to_list(length=len(ids) or 1)
+        users = await dm_service.hydrate_users(conn, [doc.get("user_id")])
+        case = cs_worker.serialize_case(doc)
+        case["user"] = users.get(doc.get("user_id")) or {"id": doc.get("user_id"), "nickname": None,
+                                                         "profile_image": None, "code": None}
+        logger.info("[admin-cs] case get admin=%s case=%s", admin_tag, str(case_id)[:8])
+        # v3.407 — 관리자 CS 화면은 사용자가 삭제한 메시지도 원문 표시(deleted 표식 동봉)
+        return {"case": case, "messages": [dm_service._serialize_message(m, for_admin=True) for m in msgs]}
+    except Exception:
+        logger.exception("[admin-cs] case get failed admin=%s case=%s", admin_tag, str(case_id)[:8])
+        return JSONResponse(status_code=500, content={"error": "케이스를 불러올 수 없습니다."})
+
+
+@router.post("/cases/{case_id}/close")
+async def close_cs_case(
+    case_id: str,
+    body: CaseCloseBody = None,
+    current_user=Depends(get_admin_user),
+    conn=Depends(get_pg),
+):
+    """케이스 종결(답장 불필요·처리 완료). 이미 closed 면 그대로 200(멱등)."""
+    from ..services import cs_worker
+
+    admin_id = str(current_user["id"])
+    oid = _case_oid(case_id)
+    if oid is None:
+        return JSONResponse(status_code=404, content={"error": "케이스를 찾을 수 없습니다."})
+    note = ((body.note if body else None) or "").strip()[:500] or None
+    try:
+        mongo = get_mongo()
+        coll = mongo[cs_worker.CASES]
+        doc = await coll.find_one({"_id": oid})
+        if not doc:
+            return JSONResponse(status_code=404, content={"error": "케이스를 찾을 수 없습니다."})
+        if doc.get("status") != cs_worker.STATUS_CLOSED:
+            now = _dt.now(_tz.utc)
+            await coll.update_one(
+                {"_id": oid},
+                {"$set": {"status": cs_worker.STATUS_CLOSED, "closed_by": admin_id, "close_note": note,
+                          "closed_at": now, "updated_at": now, "prev_status": doc.get("status")}},
+            )
+            try:
+                await _log_admin_action(conn, admin_id, "cs_case_close", "cs_case", str(oid),
+                                        {"prev_status": doc.get("status"), "note_len": len(note or "")})
+            except Exception:
+                logger.warning("[admin-cs] case close audit failed case=%s", str(case_id)[:8], exc_info=True)
+            doc = await coll.find_one({"_id": oid})
+        logger.info("[admin-cs] case close admin=%s case=%s", admin_id[:8], str(case_id)[:8])
+        return {"case": cs_worker.serialize_case(doc)}
+    except Exception:
+        logger.exception("[admin-cs] case close failed admin=%s case=%s", admin_id[:8], str(case_id)[:8])
+        return JSONResponse(status_code=500, content={"error": "요청을 처리할 수 없습니다."})
+
+
+@router.get("/worker")
+async def cs_worker_status(current_user=Depends(get_admin_user)):
+    """워커 운영 상태 — 실효 모드(override 우선)·오늘 LLM 호출 수·설정값."""
+    from ..config import settings as _s
+    from ..services import cs_worker
+
+    try:
+        return {
+            "mode": await cs_worker.effective_mode(),
+            "base_mode": cs_worker.base_mode(),
+            "override": await cs_worker.get_mode_override(),
+            "llm_calls_today": await cs_worker.llm_calls_today(),
+            "daily_llm_cap": int(getattr(_s, "cs_worker_daily_llm_cap", 300)),
+            "user_per_min": int(getattr(_s, "cs_worker_user_per_min", 3)),
+            "debounce_sec": cs_worker.debounce_sec(),
+            "min_confidence": cs_worker.min_confidence(),
+            "lookback_hours": cs_worker.lookback_hours(),
+            "model": cs_worker.llm_model(),
+        }
+    except Exception:
+        logger.exception("[admin-cs] worker status failed admin=%s", str(current_user["id"])[:8])
+        return JSONResponse(status_code=500, content={"error": "요청을 처리할 수 없습니다."})
+
+
+@router.post("/worker/mode")
+async def cs_worker_set_mode(body: WorkerModeBody, current_user=Depends(get_admin_user), conn=Depends(get_pg)):
+    """운영 스위치 — Redis override(off|shadow|auto). null/"" 이면 해제 → .env CS_WORKER_MODE 로 복귀."""
+    from ..services import cs_worker
+
+    admin_id = str(current_user["id"])
+    mode = (body.mode or "").strip().lower() or None
+    if mode is not None and mode not in cs_worker.MODES:
+        return JSONResponse(status_code=400, content={"error": "mode 는 off|shadow|auto 중 하나여야 합니다."})
+    try:
+        await cs_worker.set_mode_override(mode)
+    except Exception:
+        logger.exception("[admin-cs] worker mode set failed admin=%s", admin_id[:8])
+        return JSONResponse(status_code=503, content={"error": "모드를 바꿀 수 없습니다(Redis)."})
+    try:
+        await _log_admin_action(conn, admin_id, "cs_worker_mode", "cs_worker", "mode", {"mode": mode or "(env)"})
+    except Exception:
+        logger.warning("[admin-cs] worker mode audit failed", exc_info=True)
+    logger.info("[admin-cs] worker mode admin=%s override=%s", admin_id[:8], mode or "-")
+    return {"mode": await cs_worker.effective_mode(), "override": mode}

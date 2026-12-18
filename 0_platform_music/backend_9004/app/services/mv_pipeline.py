@@ -18,6 +18,7 @@ from typing import List, Optional
 from bson import ObjectId
 
 from ..config import settings
+from .video_models import normalize_video_model
 from ..database.minio import get_minio
 from .media_urls import public_presign
 from .mv_generator import (
@@ -1311,7 +1312,9 @@ async def run_phase1_split(job_id, mongo_db) -> None:
                                 )
 
                     # Inline extraction fallback (race / no source / failed extraction)
-                    if beat_info is None:
+                    # v3.244 — BEATS_EXTRACTION_ENABLED=false 면 인라인 madmom 도 생략
+                    #          (비트 그리드 없이 기존 균등 컷 폴백으로 진행)
+                    if beat_info is None and settings.beats_extraction_enabled:
                         from .audio_utils import detect_beats
                         beat_info = await detect_beats(audio_bytes)
                         reused_from = None  # extracted inline
@@ -1504,7 +1507,7 @@ async def run_phase1_split(job_id, mongo_db) -> None:
                 scene_type = "drama"
 
         # v43: 다운비트 우선 비트정렬 분할 (모델별 max_clip)
-        _vmodel = (job.get("video_model") or "veo").lower()
+        _vmodel = normalize_video_model(job.get("video_model"))
         _max_clip = MV_MODEL_MAX_CLIP.get(_vmodel, 8.0)
         clips = _split_by_downbeats(
             sec,
@@ -1596,7 +1599,7 @@ async def run_phase1_split(job_id, mongo_db) -> None:
                 scenario=scenario,
                 user_scene_prompt=job.get("scene_prompt"),
                 models=prompt_models,
-                video_model=job.get("video_model", "veo"),
+                video_model=normalize_video_model(job.get("video_model")),
                 asset_keys=asset_keys or None,
                 location_name=user_location_name,
                 narrative=_v45_narrative,
@@ -1713,7 +1716,7 @@ async def run_phase1_split(job_id, mongo_db) -> None:
                     scenario=scenario,
                     user_scene_prompt=job.get("scene_prompt"),
                     models=prompt_models,
-                    video_model=job.get("video_model", "veo"),
+                    video_model=normalize_video_model(job.get("video_model")),
                     asset_keys=asset_keys or None,
                     location_name=user_location_name,
                     narrative=_v45_narrative,
@@ -2258,7 +2261,7 @@ async def run_phase2_images(job_id, mongo_db, scene_numbers: Optional[List[int]]
                 lyrics_segment=scene.get("lyrics_segment", ""),
                 scene_number=scene.get("scene_number", i + 1),
                 model=job.get("video_prompt_model") or "gemini-2.5-pro",
-                video_model=job.get("video_model", "veo"),
+                video_model=normalize_video_model(job.get("video_model")),
                 has_character=bool(job.get("character_object_name")),
                 duration=float(scene.get("use_seconds", 5.0)),
                 scene_event=_event_for_scene,
@@ -2404,8 +2407,7 @@ async def run_phase3_videos(job_id, mongo_db, scene_numbers: Optional[List[int]]
         return
 
     # Resolve video model: parameter > job setting > default
-    if not video_model:
-        video_model = job.get("video_model", "veo")
+    video_model = normalize_video_model(video_model or job.get("video_model"))
     use_kling = (video_model == "kling")
     use_seedance = (video_model == "seedance")
     use_grok = (video_model == "grok")  # v66
@@ -2911,6 +2913,11 @@ async def run_phase3_videos(job_id, mongo_db, scene_numbers: Optional[List[int]]
                           and s.get("video_status") == "completed"
                           and s.get("video_object_name")
                           and not s.get("video_synclabs_object")]
+        # v3.360 [Governance] Sync Labs 사용 중지 — 립싱크 씬은 원래 영상(Kling) 그대로 둔다
+        from .sync_labs_service import SYNC_LABS_ENABLED as _SYNC_ON
+        if lipsync_scenes and not _SYNC_ON:
+            logger.info("Phase3.5: Sync Labs disabled by policy — %d lipsync scenes keep original video", len(lipsync_scenes))
+            lipsync_scenes = []
         if lipsync_scenes:
             logger.info("Phase3.5: auto Sync Labs for %d lipsync scenes", len(lipsync_scenes))
             await _update_job(mongo_db, job_id, {
@@ -3666,7 +3673,7 @@ async def _v51_regen_image_prompt_single(job: dict, scene_idx: int) -> Optional[
             scenario=job.get("scenario"),
             user_scene_prompt=job.get("scene_prompt"),
             models=models_arg,
-            video_model=job.get("video_model", "veo"),
+            video_model=normalize_video_model(job.get("video_model")),
             asset_keys=asset_keys or None,
             location_name=user_location_name,
             narrative=job.get("scenario_narrative"),
@@ -3729,7 +3736,7 @@ async def _v51_regen_video_prompt_single(job: dict, scene_idx: int) -> Optional[
             lyrics_segment=scene.get("lyrics_segment", ""),
             scene_number=scene.get("scene_number", scene_idx + 1),
             model=job.get("video_prompt_model") or "gemini-2.5-pro",
-            video_model=job.get("video_model", "veo"),
+            video_model=normalize_video_model(job.get("video_model")),
             has_character=bool(job.get("character_object_name")),
             duration=float(scene.get("use_seconds", 5.0)),
             scene_event=_event_for_scene,

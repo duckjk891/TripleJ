@@ -12,6 +12,7 @@ from typing import Optional
 import httpx
 
 from ..config import settings
+from .ai_providers import gemini_post
 from ..database.minio import get_minio
 from ..database.mongodb import get_mongo
 
@@ -40,9 +41,9 @@ async def _gemini_generate_image(prompt: str, ref_images: list = None) -> bytes:
         "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
     }
     async with httpx.AsyncClient(timeout=180.0) as client:
-        resp = await client.post(
+        resp = await gemini_post(
+            client,
             GEMINI_IMAGE_API_URL,
-            params={"key": settings.google_api_key},
             json=payload,
         )
     if resp.status_code != 200:

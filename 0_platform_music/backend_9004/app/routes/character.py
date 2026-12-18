@@ -2,7 +2,10 @@
 Character API routes — generate, save, retrieve, delete user's AI character sheet.
 """
 
+import asyncio
+import hashlib
 import io
+import json
 import logging
 import mimetypes
 import os
@@ -11,13 +14,15 @@ import uuid as uuid_lib
 from datetime import datetime, timedelta
 from typing import List, Optional
 
+import jwt
 from bson import ObjectId
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
-from ..auth import get_current_user
+from ..auth import JWT_ALGORITHM, JWT_SECRET, get_current_user
 from ..config import settings
+from ..services.ai_providers import gemini_key, openai_configured
 from ..database.minio import get_minio
 from ..database.mongodb import get_mongo
 from ..services.face_search_service import (
@@ -26,10 +31,25 @@ from ..services.face_search_service import (
 )
 from ..services.points_service import POINT_COSTS, refund_points, spend_points
 from ..services.strike_service import check_generation_allowed
+from ..services import kids_policy  # v3.232 F4 — 어린이 사진 입구 차단(킬 스위치 OFF 면 no-op)
+from ..services.word_filter import word_filter_response  # v3.232 G1
+from ..services.recognition import serialize_recognition  # v3.251 — 아티스트 인지도(RP·레벨)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/character", tags=["Character"])
+
+
+async def _kids_cartoon_gate(user_id, has_photo_input: bool, user_text):
+    """v3.232 F4+G1 — 그림체(가상) 시트: 어린이는 텍스트·프리셋·저장 시트만 허용, 얼굴 사진(file)·화풍 이미지
+    (style_image) 업로드가 하나라도 있으면 403. 사용자 설명은 금칙어 검사. ⭐ 차감·잡 생성 전에 호출.
+    킬 스위치·전체 적용 모두 OFF 면 DB 0회로 None."""
+    if not kids_policy.kids_enabled() and not getattr(settings, "word_filter_all_users", False):
+        return None
+    child = await kids_policy.is_child_user(user_id)
+    if child and has_photo_input:
+        return kids_policy.child_restricted("character_photo", user_id)
+    return await word_filter_response(user_id, [user_text], "character", child=child)
 
 ALLOWED_IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_IMAGE_SIZE = 10 * 1024 * 1024  # 10MB
@@ -321,6 +341,8 @@ def _serialize_artist(doc: dict, persona_clone: Optional[dict] = None) -> dict:
         **_persona_fields(doc, persona_clone),
         # v231 — 간편 목소리 프리셋 ("male:소프트" | "") — persona 와 상호 배타
         "voice_preset": doc.get("voice_preset") or "",
+        # v3.251 — 아티스트 인지도 (부재 시 연습생 5 기본, 레벨은 rp 재계산 자가 치유)
+        "recognition": serialize_recognition(doc.get("recognition")),
         "character_id": doc.get("character_id"),
         "kind": doc.get("kind") or "real",
         "is_default": bool(doc.get("is_default")),
@@ -335,6 +357,9 @@ def _serialize_artist(doc: dict, persona_clone: Optional[dict] = None) -> dict:
         "used_items": doc.get("used_items") or [],
         # v222: 앱 아티스트 상세의 "만들 때 사용한 사진" 표시용 — 기존 직렬화 누락 보완
         "original_photo_object_name": doc.get("original_photo_object_name") or None,
+        # v3.281 [ArtistOutfit] — 실사 옷 갈아입히기(purpose=outfit) 서버 기준 이미지 해석 지원 표식.
+        # 앱은 이 값이 True 일 때만 사진 없이 만든 실사 아티스트의 옷 갈아입히기(저장 시트 기준)를 연다.
+        "saved_sheet_outfit": True,
         "image_model": doc.get("image_model") or "nb_pro",
         "created_at": doc.get("created_at").isoformat() if doc.get("created_at") else None,
         "updated_at": doc.get("updated_at").isoformat() if doc.get("updated_at") else None,
@@ -440,6 +465,26 @@ async def _find_artist_by_cid(mongo, user_id: str, character_id: str) -> Optiona
     return await mongo.characters.find_one({"user_id": user_id, "character_id": cid})
 
 
+async def _sync_artist_name_if_changed(mongo, user_id: str, character_id: str, old_name, new_name, source: str):
+    """v3.229 N2 — 이름이 실제로 바뀐 경우에만 곡 표기 일괄 갱신(artist_name_sync).
+
+    앱은 편집 저장 때 name 을 항상 보내므로 같은 이름이면 건너뛴다(불필요한 재색인 방지).
+    실패해도 개명 자체는 성공이다 — 경고 로그만(복구 경로 = 소급 스크립트, 멱등).
+    """
+    if (old_name or "").strip() == (new_name or "").strip():
+        return None
+    try:
+        from ..services.artist_name_sync import sync_artist_name
+
+        return await sync_artist_name(mongo, user_id, character_id, new_name, source=source)
+    except Exception as e:
+        logger.warning(
+            "[ArtistNameSync] propagate failed source=%s user=%s cid=%s: %s",
+            source, (user_id or "")[:8], (character_id or "")[:8], e,
+        )
+        return None
+
+
 async def _artist_fatigue_gate(user_id: str):
     """v220 — 아티스트 디렉터 피로 게이트 (generate-sheet* 4종 공용, 슬롯/⭐ 전).
 
@@ -543,6 +588,10 @@ async def upload_original_photo(
     (`characters/{user_id}/original.{ext}`) and upserts
     `characters.original_photo_object_name`.
     """
+    # v3.232 F4 — 어린이 얼굴 원본 사진 업로드 차단(파일 읽기 전). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "character_photo")
+    if _kids_block is not None:
+        return _kids_block
     # Validate ext
     ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in ALLOWED_IMAGE_EXT:
@@ -743,6 +792,9 @@ async def generate_sheet(
     image_model: str = Form("nb_pro"),
     portrait_confirmed: Optional[str] = Form(None),  # v137 — FE 확약 체크 전달(로그용, 미전달 허용)
     character_id: Optional[str] = Form(None),  # v212 — 지정=재생성, 미지정=신규(슬롯 검사)
+    # v3.227 (H-1) — 파일 없이 서버에 남은 본인 원본(characters/[temp/]{uid}/original_*)을
+    # 얼굴 사진으로 재사용. 소유권 검증(타인 403), 얼굴 인증 게이트는 같은 바이트로 그대로 수행.
+    original_object_name: Optional[str] = Form(None),
     current_user=Depends(get_current_user),
 ):
     """Upload a reference photo and generate a photorealistic character sheet.
@@ -753,6 +805,10 @@ async def generate_sheet(
       - `*_image`: a direct UploadFile.
     Each resolved item overrides the corresponding outfit section in the prompt.
     """
+    # v3.232 F4 — 어린이 실사(얼굴 사진) 시트 차단 — 피로 게이트·⭐ 차감 전. OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "character_photo")
+    if _kids_block is not None:
+        return _kids_block
     # v137 — 확약 체크 수신 기록 (값 강제 없음 — 앱팀 9004 하위호환)
     logger.info("[character] portrait_confirmed=%s user=%s", portrait_confirmed, str(current_user["id"])[:8])
     # v217 [ModelPin] — 실사 시트 = gpt_image_2 백엔드 고정. 수신 image_model 은
@@ -764,7 +820,7 @@ async def generate_sheet(
             "[ModelPin] ignored client value mode=real recv=%s forced=%s user=%s",
             _recv_model[:24], norm_image_model, str(current_user["id"])[:8],
         )
-    if not settings.openai_api_key:
+    if not openai_configured():
         return JSONResponse(
             status_code=503,
             content={"error": "OpenAI API 키가 설정되지 않았습니다."},
@@ -775,6 +831,11 @@ async def generate_sheet(
     if _fatigued is not None:
         return _fatigued
 
+    # v3.227 — 진행 중 job 이 있으면 과금 전 409 generation_in_progress (stale 은 먼저 lazy 정리).
+    _dup = await _generation_in_progress_gate(current_user["id"], "generate-sheet")
+    if _dup is not None:
+        return _dup
+
     # v212 — 아티스트 게이트 (image_model 검증 직후·payload 검증 이전 최선두, ⭐차감 전):
     # cid 지정=재생성(404/400), 미지정=슬롯 409 (만석이면 payload 무효여도 409 선행).
     _gate_err, norm_cid = await _gate_artist_generation(current_user["id"], character_id, "real")
@@ -784,6 +845,17 @@ async def generate_sheet(
     # v161 — 텍스트-only 경로: 사진(file)과 외모 설명(user_text) 중 하나는 필수.
     user_text_clean = (user_text or "").strip()
     has_photo = file is not None and bool(file.filename)
+    # v3.227 (H-1) — 원본 재사용: 파일이 없고 original_object_name 이 오면 서버 원본을 사진으로.
+    reused_bytes = None
+    reused_ext = ""
+    reused_mime = None
+    if not has_photo and (original_object_name or "").strip():
+        _r_err, reused_bytes, reused_ext, reused_mime = _load_owned_original(
+            current_user["id"], original_object_name
+        )
+        if _r_err is not None:
+            return _r_err
+        has_photo = True
     if not has_photo and len(user_text_clean) < 2:
         return JSONResponse(
             status_code=400,
@@ -794,7 +866,10 @@ async def generate_sheet(
     contents = None
     ext = ""
     mime_type = None
-    if has_photo:
+    if reused_bytes is not None:
+        contents = reused_bytes
+        ext = reused_ext
+    elif has_photo:
         ext = os.path.splitext(file.filename or "")[1].lower()
         if ext not in ALLOWED_IMAGE_EXT:
             return JSONResponse(
@@ -821,7 +896,9 @@ async def generate_sheet(
     if denied:
         return denied
 
-    if has_photo:
+    if reused_bytes is not None:
+        mime_type = reused_mime or "image/jpeg"
+    elif has_photo:
         mime_type = mimetypes.guess_type(file.filename or "")[0] or "image/jpeg"
 
     # Resolve outfit items: ad-product object_name takes priority over upload.
@@ -964,6 +1041,10 @@ async def generate_sheet_cartoon(
     Outfit items resolve like /generate-sheet (`*_object_name` ad-product image
     takes priority over `*_image` upload) and are converted into the chosen style.
     """
+    # v3.232 F4+G1 — 어린이: 사진·화풍 이미지 업로드 거부, 설명 금칙어(피로 게이트·⭐ 차감 전)
+    _kids_block = await _kids_cartoon_gate(current_user["id"], file is not None or style_image is not None, user_text)
+    if _kids_block is not None:
+        return _kids_block
     logger.info("[character] portrait_confirmed=%s user=%s", portrait_confirmed, str(current_user["id"])[:8])
     user_id = current_user["id"]
 
@@ -976,7 +1057,7 @@ async def generate_sheet_cartoon(
             "[ModelPin] ignored client value mode=cartoon recv=%s forced=%s user=%s",
             _recv_model[:24], norm_image_model, str(current_user["id"])[:8],
         )
-    if not settings.google_api_key:
+    if not gemini_key():
         return JSONResponse(
             status_code=503,
             content={"error": "Google API 키가 설정되지 않았습니다."},
@@ -986,6 +1067,11 @@ async def generate_sheet_cartoon(
     _fatigued = await _artist_fatigue_gate(current_user["id"])
     if _fatigued is not None:
         return _fatigued
+
+    # v3.227 — 진행 중 job 이 있으면 과금 전 409 generation_in_progress (stale 은 먼저 lazy 정리).
+    _dup = await _generation_in_progress_gate(current_user["id"], "generate-sheet-cartoon")
+    if _dup is not None:
+        return _dup
 
     # v212 — 아티스트 게이트 (image_model 검증 직후·payload 검증 이전 최선두, ⭐차감 전):
     # cid 지정=재생성(404/400), 미지정=슬롯 409 (만석이면 payload 무효여도 409 선행).
@@ -1173,6 +1259,331 @@ async def refund_character_job_points(mongo, job_oid) -> bool:
         return False
 
 
+# ── v3.227 (A-보완) 생성 job 추적 — 회수·중복 차단·stale lazy 정리 ─────────────
+#
+# 서버는 접수 즉시 백그라운드로 끝까지 생성한다. 앱은 화면이 아니라 job 을 추적하고,
+# 결과 확정(save)은 앱이 한 번만 한다. 여기서는
+#   ① 미소비 결과 목록(GET /jobs/recoverable) ② 버리기(POST /job/{id}/dismiss)
+#   ③ save 시 소비 표시(consumed_at — 신규 아티스트 경로는 원자적 claim 으로 이중 저장 차단)
+#   ④ 진행 중 job 이 있으면 새 생성 409 generation_in_progress(과금 전)
+#   ⑤ 30분 넘은 processing 은 재기동을 기다리지 않고 lazy 로 failed+1회 환불
+# 을 제공한다. main.py 는 건드리지 않는다(인덱스는 여기서 프로세스당 1회 lazy 생성).
+
+STALE_JOB_MINUTES = 30  # main.py 기동 시 stale 복구와 같은 기준
+RECOVERABLE_LIST_LIMIT = 10  # 목록 상한(보관 기간은 무제한 — 사용자 결정 4)
+RECOVERABLE_FAILED_HOURS = 24  # 실패 안내 노출 창
+# 소비 표시가 없던 배포 이전 job 은 다시 나타나지 않게 하는 하한. 사용자 결정 2 에 따라
+# 2026-09-24 유실 1차 job(6ab4c16e)이 회수 목록에 '도착'으로 뜨도록 06:00Z 로 둔다.
+# 이 하한 이후라도 배포 전 job(consume_tracked 없음)은 저장 시트와 바이트 일치(etag+size)면
+# 이미 저장된 것으로 보고 숨긴다(2차 job 6ab4c22b = '샘플' 로 저장됨 → 비노출).
+RECOVERABLE_SINCE = datetime(2026, 9, 24, 6, 0, 0)
+SAVE_CLAIM_STALE_SECONDS = 120  # save 도중 프로세스가 죽어 남은 claim 재사용 기준
+
+_JOB_INDEX_READY = False
+_USER_GEN_LOCKS: dict = {}
+_LEGACY_CONSUMED_CACHE: dict = {}  # job_id → bool (배포 이전 job 의 저장 여부 판정 캐시)
+
+
+def _u8(user_id) -> str:
+    return str(user_id or "")[:8]
+
+
+async def _ensure_job_indexes(mongo) -> None:
+    """character_jobs (user_id, status, created_at) 인덱스 — 프로세스당 1회, 멱등."""
+    global _JOB_INDEX_READY
+    if _JOB_INDEX_READY:
+        return
+    _JOB_INDEX_READY = True
+    try:
+        name = await mongo.character_jobs.create_index(
+            [("user_id", 1), ("status", 1), ("created_at", -1)],
+            name="user_status_created",
+            background=True,
+        )
+        logger.info("[CharJob][migration] character_jobs index ensured name=%s", name)
+    except Exception as e:  # noqa: BLE001 — 인덱스 실패는 기능을 막지 않음(소규모 컬렉션)
+        logger.warning("[CharJob][migration] character_jobs index failed: %s", str(e)[:200])
+
+
+def _user_gen_lock(user_id: str) -> asyncio.Lock:
+    """사용자별 접수 직렬화 락 (uvicorn 단일 워커 — Dockerfile '--workers 없음')."""
+    lock = _USER_GEN_LOCKS.get(user_id)
+    if lock is None:
+        if len(_USER_GEN_LOCKS) > 5000:
+            for k in [k for k, v in _USER_GEN_LOCKS.items() if not v.locked()][:2500]:
+                _USER_GEN_LOCKS.pop(k, None)
+        lock = asyncio.Lock()
+        _USER_GEN_LOCKS[user_id] = lock
+    return lock
+
+
+async def _sweep_stale_jobs(mongo, user_id: str) -> int:
+    """이 사용자의 30분 넘은 processing job 을 failed 로 전환 + 1회 환불 (멱등).
+
+    main.py 기동 시 stale 복구와 같은 claim(status=processing 조건부 전환) +
+    refund_character_job_points(refunded 플래그 원자 claim) 를 재사용한다.
+    Returns 정리한 건수. Never raises.
+    """
+    fixed = 0
+    try:
+        cutoff = datetime.utcnow() - timedelta(minutes=STALE_JOB_MINUTES)
+        async for job in mongo.character_jobs.find(
+            {"user_id": user_id, "status": "processing", "created_at": {"$lt": cutoff}},
+            {"_id": 1},
+        ):
+            claimed = await mongo.character_jobs.find_one_and_update(
+                {"_id": job["_id"], "status": "processing"},
+                {"$set": {
+                    "status": "failed",
+                    "error": "생성 시간이 초과되어 중단됨",
+                    "stale_swept_at": datetime.utcnow(),
+                    "updated_at": datetime.utcnow(),
+                }},
+            )
+            if not claimed:
+                continue
+            fixed += 1
+            refunded = await refund_character_job_points(mongo, job["_id"])
+            logger.info(
+                "[CharJob] stale-swept job=%s user=%s refunded=%s",
+                str(job["_id"]), _u8(user_id), refunded,
+            )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[CharJob] stale sweep failed user=%s: %s", _u8(user_id), str(e)[:200])
+    return fixed
+
+
+async def _find_active_job(mongo, user_id: str) -> Optional[dict]:
+    """30분 이내 processing job (최신 1건) — stale 은 호출 전에 정리돼 있어야 한다."""
+    cutoff = datetime.utcnow() - timedelta(minutes=STALE_JOB_MINUTES)
+    return await mongo.character_jobs.find_one(
+        {"user_id": user_id, "status": "processing", "created_at": {"$gte": cutoff}},
+        sort=[("created_at", -1)],
+    )
+
+
+def _in_progress_response(job: dict) -> JSONResponse:
+    created = job.get("created_at")
+    return JSONResponse(
+        status_code=409,
+        content={
+            "error": "generation_in_progress",
+            "job_id": str(job["_id"]),
+            "mode": job.get("mode"),
+            "character_id": job.get("character_id"),
+            "created_at": created.isoformat() if isinstance(created, datetime) else None,
+            "message": "이미 아티스트를 만드는 중이에요. 완성된 뒤에 새로 만들 수 있어요.",
+        },
+    )
+
+
+async def _generation_in_progress_gate(user_id: str, route: str) -> Optional[JSONResponse]:
+    """generate 4종 공용 — 과금 전 중복 생성 차단. stale 을 먼저 정리해 영구 잠김 방지."""
+    mongo = get_mongo()
+    await _ensure_job_indexes(mongo)
+    await _sweep_stale_jobs(mongo, user_id)
+    job = await _find_active_job(mongo, user_id)
+    if job is None:
+        return None
+    logger.info(
+        "[CharJob] dup-blocked user=%s job=%s route=%s", _u8(user_id), str(job["_id"]), route,
+    )
+    return _in_progress_response(job)
+
+
+_ORIGINAL_REUSE_RE = re.compile(r"^characters/(?:temp/)?([^/]+)/original[^/]*$")
+
+
+def _load_owned_original(user_id: str, object_name: str):
+    """H-1 원본 재사용 — 소유권(경로의 uid == 본인) 검증 후 MinIO 바이트 로드.
+
+    Returns (error_response|None, bytes|None, ext, mime).
+    """
+    name = (object_name or "").strip()
+    m = _ORIGINAL_REUSE_RE.match(name)
+    if not m or ".." in name or "//" in name:
+        return JSONResponse(status_code=400, content={"error": "원본 사진 경로가 올바르지 않습니다."}), None, "", None
+    if m.group(1) != str(user_id):
+        logger.warning("[CharJob] reuse original forbidden user=%s owner=%s", _u8(user_id), _u8(m.group(1)))
+        return JSONResponse(status_code=403, content={"error": "original_forbidden"}), None, "", None
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in ALLOWED_IMAGE_EXT:
+        return JSONResponse(status_code=400, content={"error": "허용되지 않는 이미지 형식입니다. (jpg, png, webp)"}), None, "", None
+    data, mime = _load_item_image(name)
+    if not data:
+        return JSONResponse(status_code=404, content={"error": "원본 사진을 찾을 수 없습니다."}), None, "", None
+    sniffed = _sniff_image_mime(data)
+    logger.info(
+        "[CharJob] reuse original user=%s obj=…/%s bytes=%d", _u8(user_id), os.path.basename(name)[:40], len(data),
+    )
+    return None, data, ext, sniffed or mime or "image/jpeg"
+
+
+def _sniff_image_mime(data: Optional[bytes]) -> Optional[str]:
+    head = (data or b"")[:16]
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return None
+
+
+async def _legacy_job_already_saved(mongo, minio_client, job: dict, user_sheet_stats: Optional[list]) -> tuple:
+    """배포 이전(consume_tracked 없음) done job 이 이미 아티스트로 저장됐는지 판정.
+
+    save 는 temp 시트를 영구 경로로 copy_object 하므로 (size, etag) 가 같다. 사용자의
+    저장 시트들과 비교해 일치하면 '소비됨'으로 본다. DB 쓰기 없음(프로세스 캐시만).
+    Returns (saved: bool, user_sheet_stats) — stats 는 호출 간 재사용.
+    """
+    jid = str(job["_id"])
+    if jid in _LEGACY_CONSUMED_CACHE:
+        return _LEGACY_CONSUMED_CACHE[jid], user_sheet_stats
+    obj = job.get("object_name") or ""
+    try:
+        st = minio_client.stat_object(bucket_name=settings.minio_bucket_images, object_name=obj)
+        key = (st.size, (st.etag or "").strip('"'))
+    except Exception:
+        # temp 결과가 사라졌으면 회수할 수 없다 → 목록에서 제외
+        _LEGACY_CONSUMED_CACHE[jid] = True
+        return True, user_sheet_stats
+    if user_sheet_stats is None:
+        user_sheet_stats = []
+        async for doc in mongo.characters.find(
+            {"user_id": job.get("user_id")},
+            {"sheet_object_name": 1, "virtual_sheet_object_name": 1},
+        ):
+            for f in ("sheet_object_name", "virtual_sheet_object_name"):
+                so = doc.get(f)
+                if not so:
+                    continue
+                try:
+                    s2 = minio_client.stat_object(bucket_name=settings.minio_bucket_images, object_name=so)
+                    user_sheet_stats.append((s2.size, (s2.etag or "").strip('"')))
+                except Exception:
+                    continue
+    saved = any(key[0] == s[0] and (not key[1] or not s[1] or key[1] == s[1]) for s in user_sheet_stats)
+    _LEGACY_CONSUMED_CACHE[jid] = saved
+    return saved, user_sheet_stats
+
+
+async def _mark_job_consumed(mongo, user_id: str, sheet_object_name: str, character_id: Optional[str], via: str) -> Optional[str]:
+    """save 성공 후 best-effort 소비 표시 (경로 ①·③ — 같은 시트 재저장은 덮어쓰기라 멱등).
+
+    v3.235 — 표시한 job 의 _id(str) 를 반환(없음·실패 = None). 기존 호출부는 반환값을 쓰지 않는다.
+    """
+    if not sheet_object_name or not sheet_object_name.startswith("characters/temp/"):
+        return None
+    try:
+        now = datetime.utcnow()
+        job = await mongo.character_jobs.find_one_and_update(
+            {"user_id": user_id, "object_name": sheet_object_name},
+            {"$set": {"consumed_character_id": character_id, "consumed_via": via, "updated_at": now}},
+        )
+        if job is None:
+            return None  # sync 생성(job 없음) 결과 저장 — 표시할 대상 없음
+        if not job.get("consumed_at"):
+            await mongo.character_jobs.update_one(
+                {"_id": job["_id"], "consumed_at": {"$exists": False}}, {"$set": {"consumed_at": now}},
+            )
+        logger.info(
+            "[CharJob] consumed job=%s user=%s cid=%s via=%s", str(job["_id"]), _u8(user_id), character_id, via,
+        )
+        return str(job["_id"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[CharJob] consume mark failed user=%s: %s", _u8(user_id), str(e)[:200])
+        return None
+
+
+async def _outfit_follow_after_save(mongo, user_id: str, character_id: Optional[str], job_id: Optional[str], via: str) -> None:
+    """v3.235 S6 — 저장된 옷 입히기 job 을 발매 시점에 추적 표시(outfit_follow)한 곡에 착장 반영.
+
+    tracks.apply_outfit_follow(지연 import) 위임. 전 과정 best-effort — save 응답·과금·consume 표시 불변.
+    """
+    if not job_id or not character_id:
+        return
+    try:
+        from .tracks import apply_outfit_follow
+
+        await apply_outfit_follow(mongo, user_id, character_id, job_id, via)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[OutfitFollow] error user=%s job=%s err=%s — save continues", _u8(user_id), job_id, str(e)[:160])
+
+
+async def _claim_job_for_new_artist(mongo, user_id: str, sheet_object_name: str) -> tuple:
+    """경로 ②(신규 아티스트) 이중 저장 차단 — 원자적 claim.
+
+    Returns (state, job): state ∈ {"none"(job 없는 시트), "claimed", "saved"(이미 저장된
+    아티스트 있음 — job.consumed_character_id), "busy"(다른 요청이 저장 중)}.
+    """
+    if not sheet_object_name or not sheet_object_name.startswith("characters/temp/"):
+        return "none", None
+    job = await mongo.character_jobs.find_one(
+        {"user_id": user_id, "object_name": sheet_object_name}, sort=[("created_at", -1)],
+    )
+    if not job:
+        return "none", None
+    now = datetime.utcnow()
+    claimed = await mongo.character_jobs.find_one_and_update(
+        {"_id": job["_id"], "consumed_at": {"$exists": False}},
+        {"$set": {"consumed_at": now, "consumed_via": "save:create"}},
+    )
+    if claimed:
+        return "claimed", job
+    fresh = await mongo.character_jobs.find_one({"_id": job["_id"]}) or {}
+    if fresh.get("consumed_character_id"):
+        return "saved", fresh
+    # 저장 결과 없이 claim 만 남은 경우 — 동시 요청이 진행 중이거나(짧게) 이전 저장이 중간에 죽음.
+    old = fresh.get("consumed_at")
+    if isinstance(old, datetime) and (now - old).total_seconds() > SAVE_CLAIM_STALE_SECONDS:
+        reclaimed = await mongo.character_jobs.find_one_and_update(
+            {"_id": job["_id"], "consumed_at": old, "consumed_character_id": {"$exists": False}},
+            {"$set": {"consumed_at": now, "consumed_via": "save:create(reclaim)"}},
+        )
+        if reclaimed:
+            return "claimed", fresh
+    return "busy", fresh
+
+
+async def _already_saved_artist_response(mongo, user_id: str, sheet_object_name: str, job: Optional[dict] = None):
+    """이미 소비된 job 결과(consumed_character_id → 현존 아티스트)면 200 already_saved 응답, 아니면 None.
+
+    읽기 전용(쓰기 없음) — save 경로 ② 의 슬롯 검사 전 선판정과 claim 'saved' 분기가 공용으로 쓴다.
+    """
+    if job is None:
+        if not sheet_object_name or not sheet_object_name.startswith("characters/temp/"):
+            return None
+        job = await mongo.character_jobs.find_one(
+            {"user_id": user_id, "object_name": sheet_object_name}, sort=[("created_at", -1)],
+        )
+    if not job or not job.get("consumed_character_id"):
+        return None
+    prev = await _find_artist_by_cid(mongo, user_id, job.get("consumed_character_id") or "")
+    if not prev:
+        return None  # 저장됐던 아티스트가 이후 삭제됨 — 재저장 허용(호출부가 계속 진행)
+    logger.info(
+        "[CharJob] dup-save blocked job=%s user=%s cid=%s",
+        str(job.get("_id")), _u8(user_id), prev.get("character_id"),
+    )
+    resp = _serialize_artist(prev, await _resolve_persona_clone(mongo, prev))
+    resp["message"] = "이미 저장된 아티스트입니다."
+    resp["already_saved"] = True
+    return resp
+
+
+async def _release_job_claim(mongo, job_oid) -> None:
+    try:
+        await mongo.character_jobs.update_one(
+            {"_id": job_oid, "consumed_character_id": {"$exists": False}},
+            {"$unset": {"consumed_at": "", "consumed_via": ""}},
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[CharJob] claim release failed job=%s: %s", str(job_oid), str(e)[:200])
+
+
 async def _run_character_job(
     job_id: str,
     user_id: str,
@@ -1192,6 +1603,12 @@ async def _run_character_job(
     art_style_key: Optional[str] = None,
     style_ref_bytes: Optional[bytes] = None,
     style_ref_mime: Optional[str] = None,
+    bag_bytes: Optional[bytes] = None,
+    bag_mime: Optional[str] = None,
+    hat_bytes: Optional[bytes] = None,
+    hat_mime: Optional[str] = None,
+    cur_sheet_bytes: Optional[bytes] = None,
+    cur_sheet_mime: Optional[str] = None,
 ):
     """Background runner for async character sheet jobs.
 
@@ -1201,6 +1618,15 @@ async def _run_character_job(
     """
     mongo = get_mongo()
     oid = ObjectId(job_id)
+    # v3.329 — 가방/모자 제품 사진 + (실사 옷 갈아입히기) 현재 시트 = 추가 참조 이미지
+    extra_refs = [
+        (role, data, mime) for role, data, mime in (
+            ("bag", bag_bytes, bag_mime), ("hat", hat_bytes, hat_mime),
+            ("current_sheet", cur_sheet_bytes, cur_sheet_mime),
+        ) if data
+    ]
+    if extra_refs:
+        logger.info("[CharJob] job=%s extra_refs=%s", job_id, [r[0] for r in extra_refs])
     try:
         if mode == "cartoon":
             from ..services.character_generator import generate_character_sheet_cartoon
@@ -1219,6 +1645,7 @@ async def _run_character_job(
                 art_style_label=art_style_label,
                 style_ref_bytes=style_ref_bytes,
                 style_ref_mime=style_ref_mime,
+                extra_refs=extra_refs or None,
             )
         else:
             from ..services.character_generator import generate_character_sheet
@@ -1234,6 +1661,7 @@ async def _run_character_job(
                 shoes_mime=shoes_mime,
                 user_text=user_text,
                 image_model=image_model,
+                extra_refs=extra_refs or None,
             )
 
         stored = _store_temp_sheet(user_id, contents, mime_type, ext, sheet_bytes)
@@ -1251,7 +1679,14 @@ async def _run_character_job(
         if mode == "cartoon":
             update_fields["art_style"] = art_style_label
             update_fields["art_style_key"] = art_style_key
-        await mongo.character_jobs.update_one({"_id": oid}, {"$set": update_fields})
+        _prev = await mongo.character_jobs.find_one_and_update({"_id": oid}, {"$set": update_fields})
+        if _prev is not None and _prev.get("status") != "processing":
+            # v3.227 — lazy stale 정리(30분)가 먼저 failed+환불한 뒤 늦게 완성된 경우.
+            # 결과는 그대로 전달(done)하고 관측만 남긴다(환불 회수 없음).
+            logger.warning(
+                "[CharJob] job=%s late-complete after status=%s refunded=%s user=%s",
+                job_id, _prev.get("status"), _prev.get("refunded"), _u8(user_id),
+            )
         logger.info(
             "[CharJob] job=%s mode=%s status=done object=%s",
             job_id, mode, stored["object_name"],
@@ -1285,6 +1720,178 @@ async def _run_character_job(
             logger.info("[CharJob] job=%s points refunded", job_id)
 
 
+# ── v3.286 [CharJobDurable] 서버 재기동에도 아티스트 생성이 이어지게 (대표 지적 10-06) ─────────────
+# 사고(10-06): 생성 접수 직후 배포 재기동이 BackgroundTask 를 죽여 job 이 30분 'processing' 고정 —
+# 화면을 열고 있든 나갔든 무한 대기. 입력(사진·옷·스타일 이미지)이 메모리에만 있어 재개 불가였다.
+#  ① 러너 시작 시 입력 묶음을 저장소(images 버킷 characters/jobs/{job_id}/)에 보관 + 실행 인자를 doc.resume 에 기록
+#  ② 기동 시 resume_dead_character_jobs(): processing job 을 1회 자동 재개(입력 보관분), 불가하면 즉시 실패+환불
+#  ③ 러너 전체 상한 20분(wait_for) — 초과 시 실패+환불(무한 processing 금지)
+#  ④ GET /job 폴링이 30분 초과 processing 을 발견하면 그 자리에서 정리(기존 30분 sweep 재사용)
+CHAR_JOB_RUN_TIMEOUT_S = 20 * 60
+CHAR_JOB_RESUME_MAX_AGE_MIN = 25
+CHAR_JOB_RESUME_LIMIT = 1
+_CHAR_JOB_INPUT_KEYS = ("photo", "top", "bottom", "shoes", "style_ref", "bag", "hat", "cur_sheet")
+
+
+def _job_input_object(job_id: str, key: str) -> str:
+    return "characters/jobs/{}/{}".format(job_id, key)
+
+
+def _put_job_inputs_sync(job_id: str, blobs: dict) -> dict:
+    """{key: (bytes, mime)} → images 버킷 저장. 반환 {key: {"obj","mime"}} (bytes 없는 키는 생략)."""
+    minio_client = get_minio()
+    saved = {}
+    for key, (data, mime) in blobs.items():
+        if not data:
+            continue
+        obj = _job_input_object(job_id, key)
+        minio_client.put_object(
+            bucket_name=settings.minio_bucket_images, object_name=obj,
+            data=io.BytesIO(data), length=len(data),
+            content_type=mime or "application/octet-stream",
+        )
+        saved[key] = {"obj": obj, "mime": mime}
+    return saved
+
+
+def _load_job_inputs_sync(inputs: dict) -> dict:
+    minio_client = get_minio()
+    out = {}
+    for key, meta in (inputs or {}).items():
+        resp = minio_client.get_object(settings.minio_bucket_images, meta["obj"])
+        try:
+            out[key] = (resp.read(), meta.get("mime"))
+        finally:
+            resp.close()
+            resp.release_conn()
+    return out
+
+
+def _delete_job_inputs_sync(inputs: dict) -> None:
+    minio_client = get_minio()
+    for meta in (inputs or {}).values():
+        try:
+            minio_client.remove_object(settings.minio_bucket_images, meta["obj"])
+        except Exception:
+            pass
+
+
+async def _fail_and_refund_char_job(mongo, oid, reason: str) -> bool:
+    """processing 인 job 만 원자적으로 failed 전환 + 1회 환불. 전환했으면 True."""
+    claimed = await mongo.character_jobs.find_one_and_update(
+        {"_id": oid, "status": "processing"},
+        {"$set": {"status": "failed", "error": reason, "updated_at": datetime.utcnow()}},
+    )
+    if not claimed:
+        return False
+    refunded = await refund_character_job_points(mongo, oid)
+    logger.warning("[CharJob] job=%s failed reason=%s refunded=%s", str(oid), reason, refunded)
+    return True
+
+
+async def _run_character_job_durable(*, persist: bool = True, **kwargs):
+    """_run_character_job 내구성 래퍼 — 입력 보관(①)·전체 상한(③)·끝나면 입력 정리."""
+    job_id = kwargs["job_id"]
+    mongo = get_mongo()
+    oid = ObjectId(job_id)
+    inputs = None
+    if persist:
+        try:
+            blobs = {
+                "photo": (kwargs.get("contents"), kwargs.get("mime_type")),
+                "top": (kwargs.get("top_bytes"), kwargs.get("top_mime")),
+                "bottom": (kwargs.get("bottom_bytes"), kwargs.get("bottom_mime")),
+                "shoes": (kwargs.get("shoes_bytes"), kwargs.get("shoes_mime")),
+                "style_ref": (kwargs.get("style_ref_bytes"), kwargs.get("style_ref_mime")),
+                # v3.329 — 재기동 재개 시에도 가방/모자/현재 시트 유지
+                "bag": (kwargs.get("bag_bytes"), kwargs.get("bag_mime")),
+                "hat": (kwargs.get("hat_bytes"), kwargs.get("hat_mime")),
+                "cur_sheet": (kwargs.get("cur_sheet_bytes"), kwargs.get("cur_sheet_mime")),
+            }
+            inputs = await asyncio.to_thread(_put_job_inputs_sync, job_id, blobs)
+            resume_args = {k: kwargs.get(k) for k in (
+                "user_id", "mode", "ext", "user_text", "image_model", "art_style_label", "art_style_key")}
+            await mongo.character_jobs.update_one(
+                {"_id": oid}, {"$set": {"resume": {"args": resume_args, "inputs": inputs}}},
+            )
+            logger.info("[CharJob] job=%s inputs persisted keys=%s", job_id, sorted(inputs.keys()))
+        except Exception as e:
+            # 보관 실패는 생성을 막지 않는다 — 재기동 시 재개만 불가(즉시 실패+환불 경로)
+            logger.warning("[CharJob] job=%s inputs persist failed (resume disabled): %s", job_id, str(e)[:200])
+    else:
+        _doc = await mongo.character_jobs.find_one({"_id": oid}, {"resume": 1})
+        inputs = ((_doc or {}).get("resume") or {}).get("inputs")
+    try:
+        await asyncio.wait_for(_run_character_job(**kwargs), timeout=CHAR_JOB_RUN_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logger.error("[CharJob] job=%s run timeout %ds", job_id, CHAR_JOB_RUN_TIMEOUT_S)
+        await _fail_and_refund_char_job(mongo, oid, "생성 시간이 너무 오래 걸려 중단됐어요(자동 환불)")
+    finally:
+        _st = await mongo.character_jobs.find_one({"_id": oid}, {"status": 1})
+        if inputs and (_st or {}).get("status") in ("done", "failed"):
+            await asyncio.to_thread(_delete_job_inputs_sync, inputs)
+            await mongo.character_jobs.update_one({"_id": oid}, {"$unset": {"resume": ""}})
+
+
+async def resume_dead_character_jobs() -> dict:
+    """기동 시 1회(main.py lifespan) — 직전 프로세스와 함께 죽은 processing job 처리(②).
+
+    단일 워커 전제(gen_jobs BOOT 판정과 동일): 기동 시점의 processing 은 모두 고아다.
+    입력 보관분 + 25분 이내 + 재개 1회 미만 → 같은 입력으로 자동 재개(추가 과금 없음),
+    그 외 → 즉시 실패+환불(30분 대기 제거). 결과 {resumed, failed}.
+    """
+    mongo = get_mongo()
+    resumed = failed = 0
+    cutoff = datetime.utcnow() - timedelta(minutes=CHAR_JOB_RESUME_MAX_AGE_MIN)
+    async for job in mongo.character_jobs.find({"status": "processing"}):
+        oid = job["_id"]
+        r = job.get("resume") or {}
+        can_resume = bool(r.get("args")) and r.get("inputs") is not None \
+            and isinstance(job.get("created_at"), datetime) and job["created_at"] >= cutoff \
+            and int(job.get("resume_count") or 0) < CHAR_JOB_RESUME_LIMIT
+        if can_resume:
+            claimed = await mongo.character_jobs.find_one_and_update(
+                {"_id": oid, "status": "processing",
+                 "$or": [{"resume_count": {"$exists": False}}, {"resume_count": {"$lt": CHAR_JOB_RESUME_LIMIT}}]},
+                {"$inc": {"resume_count": 1}, "$set": {"resumed_at": datetime.utcnow(), "updated_at": datetime.utcnow()}},
+            )
+            if not claimed:
+                continue
+            try:
+                loaded = await asyncio.to_thread(_load_job_inputs_sync, r.get("inputs"))
+                a = r["args"]
+                kw = dict(
+                    job_id=str(oid), user_id=a["user_id"], mode=a["mode"],
+                    contents=(loaded.get("photo") or (None, None))[0],
+                    mime_type=(loaded.get("photo") or (None, None))[1],
+                    ext=a.get("ext") or ".jpg",
+                    top_bytes=(loaded.get("top") or (None, None))[0], top_mime=(loaded.get("top") or (None, None))[1],
+                    bottom_bytes=(loaded.get("bottom") or (None, None))[0], bottom_mime=(loaded.get("bottom") or (None, None))[1],
+                    shoes_bytes=(loaded.get("shoes") or (None, None))[0], shoes_mime=(loaded.get("shoes") or (None, None))[1],
+                    user_text=a.get("user_text") or "", image_model=a.get("image_model"),
+                    bag_bytes=(loaded.get("bag") or (None, None))[0], bag_mime=(loaded.get("bag") or (None, None))[1],
+                    hat_bytes=(loaded.get("hat") or (None, None))[0], hat_mime=(loaded.get("hat") or (None, None))[1],
+                    cur_sheet_bytes=(loaded.get("cur_sheet") or (None, None))[0],
+                    cur_sheet_mime=(loaded.get("cur_sheet") or (None, None))[1],
+                )
+                if a.get("mode") == "cartoon":
+                    kw.update(art_style_label=a.get("art_style_label"), art_style_key=a.get("art_style_key"),
+                              style_ref_bytes=(loaded.get("style_ref") or (None, None))[0],
+                              style_ref_mime=(loaded.get("style_ref") or (None, None))[1])
+                asyncio.create_task(_run_character_job_durable(persist=False, **kw))
+                resumed += 1
+                logger.info("[CharJob] job=%s resumed after restart user=%s mode=%s", str(oid), _u8(a["user_id"]), a.get("mode"))
+            except Exception as e:
+                logger.error("[CharJob] job=%s resume failed: %s", str(oid), str(e)[:200])
+                if await _fail_and_refund_char_job(mongo, oid, "서버 재시작 후 이어서 만들지 못했어요(자동 환불)"):
+                    failed += 1
+        else:
+            if await _fail_and_refund_char_job(mongo, oid, "서버 재시작으로 중단됐어요(자동 환불)"):
+                failed += 1
+    logger.info("[CharJob] boot resume done resumed=%d failed=%d", resumed, failed)
+    return {"resumed": resumed, "failed": failed}
+
+
 @router.post("/generate-sheet-async")
 async def generate_sheet_async(
     background_tasks: BackgroundTasks,
@@ -1295,14 +1902,29 @@ async def generate_sheet_async(
     top_object_name: Optional[str] = Form(None),
     bottom_object_name: Optional[str] = Form(None),
     shoes_object_name: Optional[str] = Form(None),
+    # v3.329 — 가방/모자 제품 사진(꾸미기 — 이름만으로 그려져 다른 가방이 되던 제보)
+    bag_object_name: Optional[str] = Form(None),
+    hat_object_name: Optional[str] = Form(None),
     user_text: str = Form(""),
     image_model: str = Form("nb_pro"),
     portrait_confirmed: Optional[str] = Form(None),  # v137 — FE 확약 체크 전달(로그용, 미전달 허용)
     character_id: Optional[str] = Form(None),  # v212 — 지정=재생성, 미지정=신규(슬롯 검사)
+    # v3.227 (H-1) — 파일 없이 본인 서버 원본을 얼굴 사진으로 재사용 (sync 와 동일 규약).
+    original_object_name: Optional[str] = Form(None),
+    # v3.281 [ArtistOutfit] — 'outfit' = 기존 아티스트 옷 갈아입히기. 이때 얼굴 기준 이미지는
+    # 서버가 대상 아티스트 doc 에서 해석한다(doc 원본 사진 → 없으면 저장 시트). 클라이언트가 보낸
+    # original_object_name 이 대상 doc 원본과 다르면 409 original_owner_mismatch (타 아티스트 얼굴 혼입 차단).
+    purpose: Optional[str] = Form(None),
+    # v3.281 — 사진 없이 만든 실사 아티스트 옷 갈아입히기: 저장 시트를 얼굴 기준으로 (cartoon v223 와 동일 의미)
+    use_saved_sheet: Optional[str] = Form(None),
     current_user=Depends(get_current_user),
 ):
     """Async variant of /generate-sheet — same form fields, returns a job_id
     immediately; generation runs in the background. Poll GET /job/{job_id}."""
+    # v3.232 F4 — 어린이 실사(얼굴 사진) 시트 차단 — 피로 게이트·중복 409·⭐ 차감 전. OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "character_photo")
+    if _kids_block is not None:
+        return _kids_block
     logger.info("[character] portrait_confirmed=%s user=%s", portrait_confirmed, str(current_user["id"])[:8])
     # Validation — identical to the sync handler.
     # v217 [ModelPin] — 실사 시트 = gpt_image_2 백엔드 고정 (sync 와 동일 정책).
@@ -1313,7 +1935,7 @@ async def generate_sheet_async(
             "[ModelPin] ignored client value mode=real(async) recv=%s forced=%s user=%s",
             _recv_model[:24], norm_image_model, str(current_user["id"])[:8],
         )
-    if not settings.openai_api_key:
+    if not openai_configured():
         return JSONResponse(
             status_code=503,
             content={"error": "OpenAI API 키가 설정되지 않았습니다."},
@@ -1324,15 +1946,99 @@ async def generate_sheet_async(
     if _fatigued is not None:
         return _fatigued
 
+    # v3.227 — 진행 중 job 이 있으면 과금 전 409 generation_in_progress (stale 은 먼저 lazy 정리).
+    _dup = await _generation_in_progress_gate(current_user["id"], "generate-sheet-async")
+    if _dup is not None:
+        return _dup
+
     # v212 — 아티스트 게이트 (image_model 검증 직후·payload 검증 이전 최선두, ⭐차감 전):
     # cid 지정=재생성(404/400), 미지정=슬롯 409 (만석이면 payload 무효여도 409 선행).
     _gate_err, norm_cid = await _gate_artist_generation(current_user["id"], character_id, "real")
     if _gate_err is not None:
         return _gate_err
 
+    # v3.281 [ArtistOutfit] — 옷 갈아입히기 얼굴 기준 = 대상 아티스트 doc 에서만 해석 (⭐차감 전).
+    # 10-04 제보: 사진 없이 만든 실사 아티스트의 옷을 바꾸자 앱이 /me(대표 아티스트) 원본 사진을
+    # original_object_name 으로 보내 대표 얼굴로 다시 그려짐. 소유자(user) 검증만 있고 대상 cid 검증이 없었다.
+    is_outfit = (purpose or "").strip().lower() == "outfit"
+    use_saved = (use_saved_sheet or "").strip().lower() in ("1", "true", "yes")
+    saved_sheet_base = None  # (bytes, mime, ext) — 저장 시트 기준(사진 없이 만든 아티스트)
+    cur_sheet_ref = None  # v3.329 (bytes, mime) — 사진 기반 아티스트 옷 갈아입히기의 현재 시트(머리 유지)
+    if (is_outfit or use_saved) and not norm_cid:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "옷 갈아입히기는 대상 아티스트(character_id) 지정 시에만 사용할 수 있습니다."},
+        )
+    if is_outfit or use_saved:
+        _odoc = await _find_artist_by_cid(get_mongo(), current_user["id"], norm_cid) or {}
+        doc_orig = (_odoc.get("original_photo_object_name") or "").strip()
+        sent_orig = (original_object_name or "").strip()
+        _mismatch_body = {
+            "error": "original_owner_mismatch",
+            "message": "이 아티스트의 사진이 아니에요. 아티스트 화면에서 다시 시도해주세요.",
+        }
+        if file is not None and bool(file.filename):
+            # 옷 갈아입히기에 새 사진 업로드는 없다(구서버 폴백 전용 경로) — 얼굴 혼입 위험이라 거부
+            logger.warning(
+                "[ArtistOutfit] guard blocked reason=file_upload user=%s cid=%s", _u8(current_user["id"]), norm_cid,
+            )
+            return JSONResponse(status_code=409, content=_mismatch_body)
+        if sent_orig and sent_orig != doc_orig:
+            logger.warning(
+                "[ArtistOutfit] guard blocked reason=original_mismatch user=%s cid=%s sent=…/%s doc=%s",
+                _u8(current_user["id"]), norm_cid, os.path.basename(sent_orig)[:40],
+                ("…/" + os.path.basename(doc_orig)[:40]) if doc_orig else "(none)",
+            )
+            return JSONResponse(status_code=409, content=_mismatch_body)
+        if doc_orig:
+            # 사진으로 만든 아티스트 — 항상 그 아티스트 자신의 원본 (클라이언트 미전송이어도 서버가 채움)
+            original_object_name = doc_orig
+            logger.info("[ArtistOutfit] base=original user=%s cid=%s", _u8(current_user["id"]), norm_cid)
+            # v3.329 — 현재 시트를 추가 참조로(머리·문신 유지 기준). 재히 10-07: 꾸미기 후 머리가 원본 사진 머리로 바뀜.
+            # 로드 실패는 생성을 막지 않는다(기존 동작으로 진행).
+            if is_outfit:
+                _cur_obj = (_odoc.get("sheet_object_name") or "").strip()
+                if _cur_obj:
+                    _cb, _cm = _load_item_image(_cur_obj)
+                    if _cb:
+                        cur_sheet_ref = (_cb, _cm or "image/png")
+                        logger.info(
+                            "[ArtistOutfit] current_sheet ref user=%s cid=%s obj=%s bytes=%d",
+                            _u8(current_user["id"]), norm_cid, _cur_obj[:80], len(_cb),
+                        )
+                    else:
+                        logger.warning("[ArtistOutfit] current_sheet load failed user=%s cid=%s", _u8(current_user["id"]), norm_cid)
+        else:
+            # 사진 없이 만든 아티스트 — 저장 시트를 얼굴 기준으로 (서버 자체 산출물 → 얼굴 인증 게이트 대상 아님)
+            original_object_name = None
+            sheet_obj = (_odoc.get("sheet_object_name") or "").strip()
+            if not sheet_obj:
+                return JSONResponse(status_code=404, content={"error": "저장된 캐릭터 시트가 없습니다."})
+            _sb, _sm = _load_item_image(sheet_obj)
+            if not _sb:
+                return JSONResponse(status_code=500, content={"error": "저장된 시트 이미지를 불러오지 못했습니다."})
+            saved_sheet_base = (_sb, _sm or "image/png", os.path.splitext(sheet_obj)[1].lower() or ".png")
+            logger.info(
+                "[ArtistOutfit] base=saved_sheet user=%s cid=%s obj=%s bytes=%d",
+                _u8(current_user["id"]), norm_cid, sheet_obj[:80], len(_sb),
+            )
+
     # v161 — 텍스트-only 경로: 사진(file)과 외모 설명(user_text) 중 하나는 필수.
     user_text_clean = (user_text or "").strip()
     has_photo = file is not None and bool(file.filename)
+    # v3.227 (H-1) — 원본 재사용: 파일이 없고 original_object_name 이 오면 서버 원본을 사진으로.
+    reused_bytes = None
+    reused_ext = ""
+    reused_mime = None
+    if saved_sheet_base is not None:
+        has_photo = True  # 저장 시트가 얼굴 기준 입력(아래 contents) — 텍스트-only 검사 면제
+    elif not has_photo and (original_object_name or "").strip():
+        _r_err, reused_bytes, reused_ext, reused_mime = _load_owned_original(
+            current_user["id"], original_object_name
+        )
+        if _r_err is not None:
+            return _r_err
+        has_photo = True
     if not has_photo and len(user_text_clean) < 2:
         return JSONResponse(
             status_code=400,
@@ -1342,7 +2048,12 @@ async def generate_sheet_async(
     contents = None
     ext = ""
     mime_type = None
-    if has_photo:
+    if saved_sheet_base is not None:
+        contents, mime_type, ext = saved_sheet_base
+    elif reused_bytes is not None:
+        contents = reused_bytes
+        ext = reused_ext
+    elif has_photo:
         ext = os.path.splitext(file.filename or "")[1].lower()
         if ext not in ALLOWED_IMAGE_EXT:
             return JSONResponse(
@@ -1368,7 +2079,11 @@ async def generate_sheet_async(
     if denied:
         return denied
 
-    if has_photo:
+    if saved_sheet_base is not None:
+        pass  # mime_type 은 위에서 저장 시트 기준으로 확정
+    elif reused_bytes is not None:
+        mime_type = reused_mime or "image/jpeg"
+    elif has_photo:
         mime_type = mimetypes.guess_type(file.filename or "")[0] or "image/jpeg"
 
     # Resolve ALL bytes inside the handler — UploadFile objects are closed
@@ -1376,12 +2091,15 @@ async def generate_sheet_async(
     top_bytes, top_mime, top_src = await _resolve_item_image(top_object_name, top_image)
     bottom_bytes, bottom_mime, bottom_src = await _resolve_item_image(bottom_object_name, bottom_image)
     shoes_bytes, shoes_mime, shoes_src = await _resolve_item_image(shoes_object_name, shoes_image)
+    bag_bytes, bag_mime, bag_src = await _resolve_item_image(bag_object_name, None)  # v3.329
+    hat_bytes, hat_mime, hat_src = await _resolve_item_image(hat_object_name, None)  # v3.329
 
     user_id = current_user["id"]
 
     # FaceGuardSquad(v135) — 실사화 경로 얼굴 인증 게이트 (sync 핸들러와 동일).
     # v161 — 사진 SHA 기반 게이트이므로 사진 첨부 시에만 검사 (텍스트-only 자연 스킵).
-    if settings.face_verify_enabled and contents is not None:
+    # v3.281 — 저장 시트 기준(사진 없이 만든 아티스트 옷 갈아입히기)은 서버 자체 산출물이라 게이트 제외.
+    if settings.face_verify_enabled and contents is not None and saved_sheet_base is None:
         from ..services.face_verify_service import is_photo_verified
 
         if not await is_photo_verified(user_id, contents):
@@ -1394,33 +2112,44 @@ async def generate_sheet_async(
     # ref 는 시도당 유니크 (point_events 유니크 인덱스와의 재시도 충돌 회피),
     # job doc 에 point_ref 로 저장해 실패/stale 복구 시 환불에 사용.
     point_ref = uuid_lib.uuid4().hex
-    if not await spend_points(user_id, "character", CHARACTER_POINT_COST, point_ref):
-        return JSONResponse(status_code=402, content=dict(INSUFFICIENT_POINTS_RESPONSE))
-
     mongo = get_mongo()
-    now = datetime.utcnow()
-    result = await mongo.character_jobs.insert_one({
-        "user_id": user_id,
-        "mode": "real",
-        "status": "processing",
-        "image_model": norm_image_model,
-        "character_id": norm_cid,  # v212 — 재생성 대상 (신규는 None)
-        "point_ref": point_ref,
-        "refunded": False,
-        "created_at": now,
-        "updated_at": now,
-    })
+    # v3.227 — 재확인 + 차감 + 접수를 사용자 락 안에서 (동시 요청 2건의 이중 접수·이중 과금 차단).
+    async with _user_gen_lock(user_id):
+        _active = await _find_active_job(mongo, user_id)
+        if _active is not None:
+            logger.info("[CharJob] dup-blocked(race) user=%s job=%s route=generate-sheet-async", _u8(user_id), str(_active["_id"]))
+            return _in_progress_response(_active)
+        if not await spend_points(user_id, "character", CHARACTER_POINT_COST, point_ref):
+            return JSONResponse(status_code=402, content=dict(INSUFFICIENT_POINTS_RESPONSE))
+
+        now = datetime.utcnow()
+        result = await mongo.character_jobs.insert_one({
+            "user_id": user_id,
+            "mode": "real",
+            "status": "processing",
+            "image_model": norm_image_model,
+            "character_id": norm_cid,  # v212 — 재생성 대상 (신규는 None)
+            "point_ref": point_ref,
+            "refunded": False,
+            "consume_tracked": True,  # v3.227 — 소비 표시 추적 대상(배포 이후 job)
+            "has_photo": contents is not None,
+            "created_at": now,
+            "updated_at": now,
+        })
     job_id = str(result.inserted_id)
 
     source = "photo+text" if (has_photo and user_text_clean) else ("photo" if has_photo else "text")
+    if saved_sheet_base is not None:
+        source = "saved_sheet+text" if user_text_clean else "saved_sheet"
     logger.info(
         "[CharJob] job=%s mode=real source=%s status=processing image_model=%s user=%s "
-        "items=top:%s/bottom:%s/shoes:%s",
-        job_id, source, norm_image_model, user_id, top_src, bottom_src, shoes_src,
+        "items=top:%s/bottom:%s/shoes:%s/bag:%s/hat:%s cur_sheet=%s",
+        job_id, source, norm_image_model, user_id, top_src, bottom_src, shoes_src, bag_src, hat_src,
+        bool(cur_sheet_ref),
     )
 
     background_tasks.add_task(
-        _run_character_job,
+        _run_character_job_durable,
         job_id=job_id,
         user_id=user_id,
         mode="real",
@@ -1435,6 +2164,12 @@ async def generate_sheet_async(
         shoes_mime=shoes_mime,
         user_text=user_text.strip(),
         image_model=norm_image_model,
+        bag_bytes=bag_bytes,
+        bag_mime=bag_mime,
+        hat_bytes=hat_bytes,
+        hat_mime=hat_mime,
+        cur_sheet_bytes=cur_sheet_ref[0] if cur_sheet_ref else None,
+        cur_sheet_mime=cur_sheet_ref[1] if cur_sheet_ref else None,
     )
 
     return {"job_id": job_id, "status": "processing"}
@@ -1450,6 +2185,9 @@ async def generate_sheet_cartoon_async(
     top_object_name: Optional[str] = Form(None),
     bottom_object_name: Optional[str] = Form(None),
     shoes_object_name: Optional[str] = Form(None),
+    # v3.329 — 가방/모자 제품 사진(꾸미기 — 이름만으로 그려져 다른 가방이 되던 제보)
+    bag_object_name: Optional[str] = Form(None),
+    hat_object_name: Optional[str] = Form(None),
     user_text: str = Form(""),
     image_model: str = Form("nb_pro"),
     portrait_confirmed: Optional[str] = Form(None),  # v137 — FE 확약 체크 전달(로그용, 미전달 허용)
@@ -1465,6 +2203,10 @@ async def generate_sheet_cartoon_async(
 ):
     """Async variant of /generate-sheet-cartoon — same form fields, returns a
     job_id immediately; generation runs in the background. Poll GET /job/{job_id}."""
+    # v3.232 F4+G1 — 어린이: 사진·화풍 이미지 업로드 거부(use_saved_sheet·프리셋·텍스트 허용), 설명 금칙어
+    _kids_block = await _kids_cartoon_gate(current_user["id"], file is not None or style_image is not None, user_text)
+    if _kids_block is not None:
+        return _kids_block
     logger.info("[character] portrait_confirmed=%s user=%s", portrait_confirmed, str(current_user["id"])[:8])
     user_id = current_user["id"]
 
@@ -1477,7 +2219,7 @@ async def generate_sheet_cartoon_async(
             "[ModelPin] ignored client value mode=cartoon(async) recv=%s forced=%s user=%s",
             _recv_model[:24], norm_image_model, str(current_user["id"])[:8],
         )
-    if not settings.google_api_key:
+    if not gemini_key():
         return JSONResponse(
             status_code=503,
             content={"error": "Google API 키가 설정되지 않았습니다."},
@@ -1487,6 +2229,11 @@ async def generate_sheet_cartoon_async(
     _fatigued = await _artist_fatigue_gate(current_user["id"])
     if _fatigued is not None:
         return _fatigued
+
+    # v3.227 — 진행 중 job 이 있으면 과금 전 409 generation_in_progress (stale 은 먼저 lazy 정리).
+    _dup = await _generation_in_progress_gate(current_user["id"], "generate-sheet-cartoon-async")
+    if _dup is not None:
+        return _dup
 
     # v212 — 아티스트 게이트 (image_model 검증 직후·payload 검증 이전 최선두, ⭐차감 전):
     # cid 지정=재생성(404/400), 미지정=슬롯 409 (만석이면 payload 무효여도 409 선행).
@@ -1548,6 +2295,8 @@ async def generate_sheet_cartoon_async(
     top_bytes, top_mime, top_src = await _resolve_item_image(top_object_name, top_image)
     bottom_bytes, bottom_mime, bottom_src = await _resolve_item_image(bottom_object_name, bottom_image)
     shoes_bytes, shoes_mime, shoes_src = await _resolve_item_image(shoes_object_name, shoes_image)
+    bag_bytes, bag_mime, bag_src = await _resolve_item_image(bag_object_name, None)  # v3.329
+    hat_bytes, hat_mime, hat_src = await _resolve_item_image(hat_object_name, None)  # v3.329
 
     # v223 — 저장 시트 로드 (⭐차감 전 — 실패 시 무과금 에러).
     # file 미첨부 + use_saved_sheet 이면 doc.sheet_object_name 을 [인물 사진]
@@ -1655,35 +2404,43 @@ async def generate_sheet_cartoon_async(
 
     # Points — 검증 통과 후 job 접수 전 2포인트 선차감 (부족 시 402, job 미생성).
     point_ref = uuid_lib.uuid4().hex
-    if not await spend_points(user_id, "character", CHARACTER_POINT_COST, point_ref):
-        return JSONResponse(status_code=402, content=dict(INSUFFICIENT_POINTS_RESPONSE))
-
     mongo = get_mongo()
-    now = datetime.utcnow()
-    result = await mongo.character_jobs.insert_one({
-        "user_id": user_id,
-        "mode": "cartoon",
-        "status": "processing",
-        "image_model": norm_image_model,
-        "art_style": art_style_label,
-        "art_style_key": art_style_key,
-        "character_id": norm_cid,  # v212 — 재생성 대상 (신규는 None)
-        "point_ref": point_ref,
-        "refunded": False,
-        "created_at": now,
-        "updated_at": now,
-    })
+    # v3.227 — 재확인 + 차감 + 접수를 사용자 락 안에서 (동시 요청 2건의 이중 접수·이중 과금 차단).
+    async with _user_gen_lock(user_id):
+        _active = await _find_active_job(mongo, user_id)
+        if _active is not None:
+            logger.info("[CharJob] dup-blocked(race) user=%s job=%s route=generate-sheet-cartoon-async", _u8(user_id), str(_active["_id"]))
+            return _in_progress_response(_active)
+        if not await spend_points(user_id, "character", CHARACTER_POINT_COST, point_ref):
+            return JSONResponse(status_code=402, content=dict(INSUFFICIENT_POINTS_RESPONSE))
+
+        now = datetime.utcnow()
+        result = await mongo.character_jobs.insert_one({
+            "user_id": user_id,
+            "mode": "cartoon",
+            "status": "processing",
+            "image_model": norm_image_model,
+            "art_style": art_style_label,
+            "art_style_key": art_style_key,
+            "character_id": norm_cid,  # v212 — 재생성 대상 (신규는 None)
+            "point_ref": point_ref,
+            "refunded": False,
+            "consume_tracked": True,  # v3.227 — 소비 표시 추적 대상(배포 이후 job)
+            "has_photo": has_photo,
+            "created_at": now,
+            "updated_at": now,
+        })
     job_id = str(result.inserted_id)
 
     source = "photo+text" if (has_photo and user_text_clean) else ("photo" if has_photo else "text")
     logger.info(
         "[CharJob] job=%s mode=cartoon source=%s status=processing image_model=%s art_style=%s "
-        "user=%s items=top:%s/bottom:%s/shoes:%s",
-        job_id, source, norm_image_model, art_style_label, user_id, top_src, bottom_src, shoes_src,
+        "user=%s items=top:%s/bottom:%s/shoes:%s/bag:%s/hat:%s",
+        job_id, source, norm_image_model, art_style_label, user_id, top_src, bottom_src, shoes_src, bag_src, hat_src,
     )
 
     background_tasks.add_task(
-        _run_character_job,
+        _run_character_job_durable,
         job_id=job_id,
         user_id=user_id,
         mode="cartoon",
@@ -1702,6 +2459,10 @@ async def generate_sheet_cartoon_async(
         art_style_key=art_style_key,
         style_ref_bytes=style_ref_bytes,
         style_ref_mime=style_ref_mime,
+        bag_bytes=bag_bytes,
+        bag_mime=bag_mime,
+        hat_bytes=hat_bytes,
+        hat_mime=hat_mime,
     )
 
     return {"job_id": job_id, "status": "processing"}
@@ -1729,6 +2490,12 @@ async def get_character_job(
     if not job or job.get("user_id") != current_user["id"]:
         return not_found
 
+    # v3.286 [CharJobDurable] ④: 폴링이 상한 초과 processing 을 보면 그 자리에서 정리(무한 'processing' 금지)
+    if job.get("status") == "processing" and isinstance(job.get("created_at"), datetime) \
+            and job["created_at"] < datetime.utcnow() - timedelta(minutes=STALE_JOB_MINUTES):
+        await _sweep_stale_jobs(mongo, current_user["id"])
+        job = await mongo.character_jobs.find_one({"_id": ObjectId(job_id)}) or job
+
     # debug level — 5s polling would flood info logs.
     logger.debug("[CharJob] poll job=%s status=%s", job_id, job.get("status"))
 
@@ -1748,7 +2515,151 @@ async def get_character_job(
             resp[key] = job[key]
     if job.get("completed_at") is not None:
         resp["completed_at"] = _iso(job.get("completed_at"))
+    # v3.227 — 회수 상태(가산 필드): 이미 저장됐거나 버린 결과인지.
+    resp["consumed"] = bool(job.get("consumed_at"))
+    resp["dismissed"] = bool(job.get("dismissed_at"))
+    if job.get("consumed_character_id"):
+        resp["consumed_character_id"] = job["consumed_character_id"]
+    if job.get("refunded") is not None:
+        resp["refunded"] = bool(job.get("refunded"))
     return resp
+
+
+# ── v3.227 GET /api/character/jobs/recoverable ──────────────────────────────
+
+
+def _iso_dt(v):
+    return v.isoformat() if isinstance(v, datetime) else None
+
+
+def _recoverable_item(job: dict) -> dict:
+    status = job.get("status")
+    item = {
+        "job_id": str(job["_id"]),
+        "mode": job.get("mode"),
+        "status": status,
+        "character_id": job.get("character_id"),
+        "created_at": _iso_dt(job.get("created_at")),
+    }
+    if status == "done":
+        item.update({
+            "object_name": job.get("object_name"),
+            "preview_url": job.get("preview_url"),
+            "original_object_name": job.get("original_object_name"),
+            "has_photo": bool(job.get("original_object_name")),
+            "image_model": job.get("image_model"),
+            "art_style": job.get("art_style"),
+            "art_style_key": job.get("art_style_key"),
+            "completed_at": _iso_dt(job.get("completed_at")),
+        })
+    elif status == "processing":
+        created = job.get("created_at")
+        if isinstance(created, datetime):
+            item["elapsed_sec"] = max(0, int((datetime.utcnow() - created).total_seconds()))
+        item["has_photo"] = job.get("has_photo")
+    elif status == "failed":
+        item.update({
+            "error": (job.get("error") or "")[:200],
+            "refunded": bool(job.get("refunded")),
+            "updated_at": _iso_dt(job.get("updated_at")),
+        })
+    return item
+
+
+@router.get("/jobs/recoverable")
+async def list_recoverable_jobs(current_user=Depends(get_current_user)):
+    """v3.227 — 내 미소비 생성 결과(done) + 진행 중(processing) + 최근 실패(failed, 24h).
+
+    - done: consumed_at·dismissed_at 없음, created_at >= RECOVERABLE_SINCE (보관 기간 무제한).
+      배포 이전 job(consume_tracked 없음)은 저장된 시트와 바이트 일치하면 제외.
+    - 조회 시 30분 넘은 processing 은 즉시 failed + 1회 환불(lazy — 재기동 불필요).
+    - 최신순, done+processing 최대 RECOVERABLE_LIST_LIMIT 건 + failed 최대 5건.
+    Response: {"jobs": [...], "count": n, "stale_fixed": k}
+    """
+    user_id = current_user["id"]
+    mongo = get_mongo()
+    await _ensure_job_indexes(mongo)
+    stale_fixed = await _sweep_stale_jobs(mongo, user_id)
+
+    base = {
+        "user_id": user_id,
+        "created_at": {"$gte": RECOVERABLE_SINCE},
+        "consumed_at": {"$exists": False},
+        "dismissed_at": {"$exists": False},
+    }
+    live: list = []
+    minio_client = None
+    sheet_stats = None
+    legacy_hidden = 0
+    cursor = mongo.character_jobs.find(
+        {**base, "status": {"$in": ["processing", "done"]}},
+    ).sort("created_at", -1).limit(RECOVERABLE_LIST_LIMIT * 3)
+    async for job in cursor:
+        if job.get("status") == "done" and not job.get("consume_tracked"):
+            if minio_client is None:
+                minio_client = get_minio()
+            saved, sheet_stats = await _legacy_job_already_saved(mongo, minio_client, job, sheet_stats)
+            if saved:
+                legacy_hidden += 1
+                continue
+        live.append((job.get("created_at") or datetime.min, _recoverable_item(job)))
+        if len(live) >= RECOVERABLE_LIST_LIMIT:
+            break
+
+    failed: list = []
+    fail_cutoff = datetime.utcnow() - timedelta(hours=RECOVERABLE_FAILED_HOURS)
+    async for job in mongo.character_jobs.find(
+        {**base, "status": "failed", "updated_at": {"$gte": fail_cutoff}},
+    ).sort("created_at", -1).limit(5):
+        failed.append((job.get("created_at") or datetime.min, _recoverable_item(job)))
+
+    merged = sorted(live + failed, key=lambda t: t[0], reverse=True)
+    jobs = [item for _, item in merged]
+    logger.info(
+        "[CharJob] recoverable user=%s n=%d done=%d processing=%d failed=%d stale_fixed=%d legacy_hidden=%d",
+        _u8(user_id), len(jobs),
+        sum(1 for _, j in live if j["status"] == "done"),
+        sum(1 for _, j in live if j["status"] == "processing"),
+        len(failed), stale_fixed, legacy_hidden,
+    )
+    return {"jobs": jobs, "count": len(jobs), "stale_fixed": stale_fixed}
+
+
+# ── v3.227 POST /api/character/job/{job_id}/dismiss ─────────────────────────
+
+
+@router.post("/job/{job_id}/dismiss")
+async def dismiss_character_job(job_id: str, current_user=Depends(get_current_user)):
+    """v3.227 — 결과 버리기(회수 목록에서 숨김). 본인 done/failed job 만, 환불 없음.
+
+    404 = 형식 오류·없음·타인 job (존재 비노출), 409 job_processing = 아직 생성 중.
+    이미 버렸거나 저장된 job 은 200 (멱등).
+    """
+    not_found = JSONResponse(status_code=404, content={"error": "작업을 찾을 수 없습니다."})
+    if not ObjectId.is_valid(job_id):
+        return not_found
+    user_id = current_user["id"]
+    mongo = get_mongo()
+    job = await mongo.character_jobs.find_one({"_id": ObjectId(job_id)})
+    if not job or job.get("user_id") != user_id:
+        return not_found
+    status = job.get("status")
+    if status == "processing":
+        return JSONResponse(
+            status_code=409,
+            content={"error": "job_processing", "message": "아직 만드는 중인 작업은 버릴 수 없어요."},
+        )
+    if job.get("dismissed_at") or job.get("consumed_at"):
+        return {
+            "job_id": job_id, "status": status, "dismissed": bool(job.get("dismissed_at")),
+            "consumed": bool(job.get("consumed_at")), "already": True,
+        }
+    await mongo.character_jobs.update_one(
+        {"_id": job["_id"], "dismissed_at": {"$exists": False}},
+        {"$set": {"dismissed_at": datetime.utcnow(), "updated_at": datetime.utcnow()}},
+    )
+    logger.info("[CharJob] dismissed job=%s user=%s status=%s", job_id, _u8(user_id), status)
+    return {"job_id": job_id, "status": status, "dismissed": True, "consumed": False, "already": False}
 
 
 # ── POST /api/character/refine ─────────────────────────────────────────────
@@ -1772,6 +2683,10 @@ async def refine_sheet(
         generate 응답 echo 가 곧 고정 모델이라 자동 수렴)
       ③ 무효·누락 → nb_pro 폴백 (400 분기 소멸)
     """
+    # v3.232 F4 — 어린이 다듬기(photo 필수 = 얼굴 사진 입구) 차단 — ⭐ 차감 전. OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "character_photo")
+    if _kids_block is not None:
+        return _kids_block
     _refine_cid = (character_id or "").strip()
     if _refine_cid:
         _mongo_for_kind = get_mongo()
@@ -1805,12 +2720,12 @@ async def refine_sheet(
                 (image_model or "")[:24], norm_image_model, str(current_user["id"])[:8],
             )
     # 키 가드 — 결정된 모델 것만
-    if norm_image_model == "nb_pro" and not settings.google_api_key:
+    if norm_image_model == "nb_pro" and not gemini_key():
         return JSONResponse(
             status_code=503,
             content={"error": "Google API 키가 설정되지 않았습니다."},
         )
-    if norm_image_model == "gpt_image_2" and not settings.openai_api_key:
+    if norm_image_model == "gpt_image_2" and not openai_configured():
         return JSONResponse(
             status_code=503,
             content={"error": "OpenAI API 키가 설정되지 않았습니다."},
@@ -1905,16 +2820,16 @@ async def save_character(
     raw_tags = body.personality_tags or []
     personality_tags_val = [t.strip() for t in raw_tags if isinstance(t, str) and t.strip()]
 
+    # v3.461 [SaveTrim] 이름·나이·성별은 대화 답을 그대로 실어 오므로 길이 초과로 거절하면
+    # 이미 ⭐를 쓰고 완성된 아티스트가 영영 저장되지 않는다(12-03 김수석: 성별 20자 초과 400 반복).
+    # 저장은 받아 주고 상한 길이로 잘라 보관한다(시트 생성에는 원문이 이미 반영됨).
+    _trimmed = []
     if len(name_val) > NAME_MAX_LEN:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "이름은 {}자 이하여야 합니다.".format(NAME_MAX_LEN)},
-        )
+        _trimmed.append(("name", len(name_val)))
+        name_val = name_val[:NAME_MAX_LEN].strip()
     if len(age_val) > AGE_MAX_LEN:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "나이는 {}자 이하여야 합니다.".format(AGE_MAX_LEN)},
-        )
+        _trimmed.append(("age", len(age_val)))
+        age_val = age_val[:AGE_MAX_LEN].strip()
     if len(personality_text_val) > PERSONALITY_TEXT_MAX_LEN:
         return JSONResponse(
             status_code=400,
@@ -1935,10 +2850,10 @@ async def save_character(
     # v212 — 성별 (자유 문자열, 빈값 허용, enum 비강제)
     gender_val = (body.gender or "").strip()
     if len(gender_val) > GENDER_MAX_LEN:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "성별은 {}자 이하여야 합니다.".format(GENDER_MAX_LEN)},
-        )
+        _trimmed.append(("gender", len(gender_val)))
+        gender_val = gender_val[:GENDER_MAX_LEN].strip()
+    if _trimmed:
+        logger.info("[SaveTrim] user=%s trimmed=%s", str(user_id)[:8], _trimmed)
 
     # Verify the temp sheet exists in MinIO (전 경로 공통 선행 검사)
     try:
@@ -2023,12 +2938,19 @@ async def save_character(
             )
 
         await mongo.characters.update_one({"_id": artist["_id"]}, _update_doc)
+        if "name" in set_fields:  # v3.229 N2 — 재생성 저장에서 이름을 바꾼 경우도 곡 표기 따라감
+            await _sync_artist_name_if_changed(
+                mongo, user_id, artist["character_id"], artist.get("name"), set_fields["name"], "save",
+            )
         saved = await mongo.characters.find_one({"_id": artist["_id"]})
         logger.info(
             "[ArtistV212] save path=1(update) user=%s cid=%s kind=%s fields=%s",
             user_id[:8], artist["character_id"], artist.get("kind"),
             sorted(k for k in set_fields if k != "updated_at"),
         )
+        # v3.227 — 소비 표시(best-effort, 같은 시트 재저장은 덮어쓰기라 멱등)
+        _consumed_job = await _mark_job_consumed(mongo, user_id, body.sheet_object_name, artist["character_id"], "save:update")
+        await _outfit_follow_after_save(mongo, user_id, artist["character_id"], _consumed_job, "save:update")  # v3.235 S6
         resp = _serialize_artist(saved, await _resolve_persona_clone(mongo, saved))
         resp["message"] = "아티스트가 저장되었습니다."
         return resp
@@ -2036,6 +2958,13 @@ async def save_character(
     # ── v212 경로 ②: kind 지정 (신규 아티스트) — 슬롯 검사 (초과 409)
     if kind_val:
         from ..services.slots_service import check_slot_available, get_slots
+
+        # v3.227 — 저장 재시도 멱등: 이미 소비된 job 결과(consumed_character_id 의 아티스트 존재)면
+        # 슬롯 검사 **전에** already_saved 로 반환한다. (마지막 슬롯을 채운 저장의 재시도가
+        # 슬롯 409 로 떨어지지 않게 — 신규 저장의 슬롯 검사는 아래에서 그대로 수행)
+        _prev_saved = await _already_saved_artist_response(mongo, user_id, body.sheet_object_name)
+        if _prev_saved is not None:
+            return _prev_saved
 
         # 슬롯 검사는 단일 관문(check_slot_available) 경유 — generate 미지정과 동일 409
         _slot_err = await check_slot_available(user_id)
@@ -2053,9 +2982,30 @@ async def save_character(
         if _p_err is not None:
             return _p_err
 
+        # v3.227 — 이중 저장 차단: 같은 job 결과로 신규 아티스트가 두 번 생기지 않게 원자적 claim.
+        # 이미 저장된 결과면 기존 아티스트를 그대로 돌려준다(200, already_saved=true — 멱등).
+        _claim_state, _claim_job = await _claim_job_for_new_artist(mongo, user_id, body.sheet_object_name)
+        if _claim_state == "saved":
+            _prev_saved = await _already_saved_artist_response(mongo, user_id, body.sheet_object_name, _claim_job)
+            if _prev_saved is not None:
+                return _prev_saved
+            # 저장됐던 아티스트가 이후 삭제됨 — 다시 저장 허용(새 cid 로 소비 표시 갱신).
+            _claim_state = "claimed"
+        elif _claim_state == "busy":
+            logger.info("[CharJob] save busy job=%s user=%s", str(_claim_job.get("_id")), _u8(user_id))
+            return JSONResponse(
+                status_code=409,
+                content={"error": "save_in_progress", "message": "저장 중이에요. 잠시 후 다시 시도해주세요."},
+            )
+
         new_cid = uuid_lib.uuid4().hex
         permanent_object = "characters/{}/{}/sheet.png".format(user_id, new_cid)
-        _copy_sheet_to_permanent(minio_client, body.sheet_object_name, permanent_object)
+        try:
+            _copy_sheet_to_permanent(minio_client, body.sheet_object_name, permanent_object)
+        except Exception:
+            if _claim_state == "claimed" and _claim_job is not None:
+                await _release_job_claim(mongo, _claim_job["_id"])
+            raise
 
         now = datetime.utcnow()
         new_doc = {
@@ -2083,7 +3033,14 @@ async def save_character(
                 "[VoiceLink] save link user=%s cid=%s clone=%s (create)",
                 user_id[:8], new_cid, _p_set.get("persona_id"),
             )
-        await mongo.characters.insert_one(new_doc)
+        try:
+            await mongo.characters.insert_one(new_doc)
+        except Exception:
+            if _claim_state == "claimed" and _claim_job is not None:
+                await _release_job_claim(mongo, _claim_job["_id"])
+            raise
+        if _claim_job is not None:
+            await _mark_job_consumed(mongo, user_id, body.sheet_object_name, new_cid, "save:create")
         logger.info(
             "[ArtistV212] save path=2(create) user=%s cid=%s kind=%s is_default=%s used=%d/%d",
             user_id[:8], new_cid, kind_val, new_doc["is_default"], used + 1, mx,
@@ -2142,6 +3099,10 @@ async def save_character(
             await mongo.characters.update_one(
                 {"user_id": user_id, "character_id": rep_cid}, {"$set": set_fields}
             )
+            if "name" in set_fields:  # v3.229 N2 — 레거시 저장 경로(실사 대표)의 이름 변경도 동일 처리
+                await _sync_artist_name_if_changed(
+                    mongo, user_id, rep_cid, rep.get("name"), set_fields["name"], "legacy_save",
+                )
             target_cid = rep_cid
         else:
             # 해당 kind 대표 없음 — 신규 doc 생성 (슬롯 면제)
@@ -2176,6 +3137,8 @@ async def save_character(
             user_id[:8], variant, target_cid,
         )
         saved_doc = await mongo.characters.find_one({"user_id": user_id, "character_id": target_cid}) or {}
+        _consumed_job = await _mark_job_consumed(mongo, user_id, body.sheet_object_name, target_cid, "save:legacy")
+        await _outfit_follow_after_save(mongo, user_id, target_cid, _consumed_job, "save:legacy")  # v3.235 S6
         if is_virtual:
             return {
                 "variant": "virtual",
@@ -2252,6 +3215,7 @@ async def save_character(
     # Re-read so we can return the (possibly previously-set) original photo
     # object name to the client.
     saved = await mongo.characters.find_one({"user_id": user_id}) or {}
+    await _mark_job_consumed(mongo, user_id, body.sheet_object_name, saved.get("character_id"), "save:legacy0")
 
     if is_virtual:
         logger.info(
@@ -2437,13 +3401,98 @@ async def delete_my_character(
 # ── GET /api/character/preview/{object_name:path} ───────────────────────────
 
 
+def _preview_path_invalid(name: str) -> bool:
+    """경로 우회 차단: 빈/절대/역슬래시/빈 세그먼트('//')/'.'·'..' 세그먼트."""
+    if not name or name.startswith("/") or "\\" in name:
+        return True
+    return any(seg in ("", ".", "..") for seg in name.split("/"))
+
+
+def _original_photo_owner(name: str) -> Optional[str]:
+    """v3.227 (H-3) — 원본 얼굴 사진 경로면 소유자 uid, 아니면 None.
+
+    대상: characters/{uid}/original*  (upload-original-photo 영구본, 구 고정명 original.{ext} 포함)
+          characters/temp/{uid}/original*  (generate 시 temp 원본)
+    """
+    parts = name.split("/")
+    if len(parts) == 3 and parts[0] == "characters" and parts[1] != "temp" and parts[2].startswith("original"):
+        return parts[1]
+    if len(parts) == 4 and parts[0] == "characters" and parts[1] == "temp" and parts[3].startswith("original"):
+        return parts[2]
+    return None
+
+
+async def _preview_viewer_from_header(request: Request) -> tuple:
+    """Authorization: Bearer 헤더만 인정(쿼리 ?token= 미허용 — URL/액세스 로그 노출 방지).
+
+    Returns (session|None, reason). get_current_user 와 같은 JWT+Redis 세션 검증.
+    """
+    auth = request.headers.get("authorization") or ""
+    if not auth.startswith("Bearer "):
+        return None, "no_token"
+    token = auth[7:].strip()
+    if not token:
+        return None, "no_token"
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM], options={"verify_exp": True})
+    except jwt.InvalidTokenError:
+        return None, "bad_token"
+    uid = payload.get("id")
+    if not uid:
+        return None, "bad_token"
+    try:
+        from ..database.redis import get_redis
+
+        raw = await get_redis().get("session:{}".format(uid))
+    except Exception:
+        return None, "session_error"
+    if not raw:
+        return None, "no_session"
+    try:
+        session = json.loads(raw)
+    except Exception:
+        return None, "session_error"
+    session.setdefault("role", "user")
+    return session, "ok"
+
+
 @router.get("/preview/{object_name:path}")
-async def character_preview(object_name: str):
-    """Proxy character sheet image from MinIO for external access."""
+async def character_preview(object_name: str, request: Request):
+    """Proxy character sheet image from MinIO for external access.
+
+    v3.227 (H-3): 원본 얼굴 사진(characters/[temp/]{uid}/original*)은 **소유자 본인 또는
+    관리자**의 Authorization 헤더가 있을 때만 200, 그 외 404(존재 비노출 — faces/ 관행).
+    시트·아이템 등 나머지 경로는 기존대로 무인증 공개. media_type 은 매직바이트 판별.
+    """
+    not_found = JSONResponse(status_code=404, content={"error": "이미지를 찾을 수 없습니다."})
     # FaceGuardSquad(v135) — faces/ 는 암호화 얼굴 데이터(백엔드 전용) 경로. 프록시 노출 금지.
     # TrustSquad(v138) — evidence/ 는 신고 증거 격리 보존 경로(어드민 전용). 동일 차단.
     if object_name.startswith(("faces/", "evidence/")):
-        return JSONResponse(status_code=404, content={"error": "이미지를 찾을 수 없습니다."})
+        return not_found
+    if _preview_path_invalid(object_name):
+        logger.info("[PreviewGuard] invalid path rejected len=%d", len(object_name))
+        return not_found
+
+    private = False
+    owner = _original_photo_owner(object_name)
+    if owner is not None:
+        viewer, reason = await _preview_viewer_from_header(request)
+        if viewer is None:
+            logger.info("[PreviewGuard] original denied reason=%s owner=%s", reason, _u8(owner))
+            return not_found
+        is_admin = viewer.get("role") == "admin"
+        if str(viewer.get("id")) != owner and not is_admin:
+            logger.info(
+                "[PreviewGuard] original denied reason=not_owner viewer=%s owner=%s",
+                _u8(viewer.get("id")), _u8(owner),
+            )
+            return not_found
+        private = True
+        logger.info(
+            "[PreviewGuard] original allowed viewer=%s owner=%s admin=%s",
+            _u8(viewer.get("id")), _u8(owner), is_admin,
+        )
+
     minio_client = get_minio()
     try:
         response = minio_client.get_object(
@@ -2453,12 +3502,10 @@ async def character_preview(object_name: str):
         data = response.read()
         response.close()
         response.release_conn()
-        return Response(content=data, media_type="image/png")
     except Exception:
-        return JSONResponse(
-            status_code=404,
-            content={"error": "이미지를 찾을 수 없습니다."},
-        )
+        return not_found
+    headers = {"Cache-Control": "private, no-store"} if private else None
+    return Response(content=data, media_type=_sniff_image_mime(data) or "image/png", headers=headers)
 
 
 # ── v42: User Location Library (CRUD) ───────────────────────────────────────
@@ -2514,6 +3561,10 @@ async def create_user_location(
     current_user=Depends(get_current_user),
 ):
     """Upload a real-world location photo to the user's location library."""
+    # v3.232 F4 — 어린이 실제 장소 사진 업로드 차단(파일 읽기 전). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "location_photo")
+    if _kids_block is not None:
+        return _kids_block
     name_val = (name or "").strip()
     if not name_val:
         return JSONResponse(
@@ -2857,6 +3908,11 @@ async def patch_artist(
         await mongo.characters.update_many(
             {"user_id": user_id, "_id": {"$ne": doc["_id"]}},
             {"$set": {"is_default": False}},
+        )
+    if "name" in set_fields:
+        # v3.229 N2 — 개명 시 그 아티스트 곡 표기(artist_name·스냅샷 이름·출처·MV 스냅샷) 따라감
+        await _sync_artist_name_if_changed(
+            mongo, user_id, doc["character_id"], doc.get("name"), set_fields["name"], "patch",
         )
     if persona_action == "set" and persona_set.get("persona_id"):
         logger.info(

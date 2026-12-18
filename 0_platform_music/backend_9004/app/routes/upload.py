@@ -3,22 +3,26 @@ import io
 import logging
 import mimetypes
 import os
+import re
 import uuid as uuid_lib
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from bson import ObjectId
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from ..auth import get_current_user
 from ..config import settings
+from ..services.ai_providers import gemini_key, openai_configured
 from ..database.minio import get_minio
 from ..database.mongodb import get_mongo
 from ..database.postgres import get_pg
 from ..database.redis import get_redis
+from ..services import gen_jobs as gj  # v3.228 — 커버·다듬기 요청 원장·중복 차단·멈춘 작업 환불
 from ..services.media_urls import browser_image_url, browser_video_url, public_presign
+from ..services import kids_policy  # v3.232 F2·F6 — 어린이 사진 업로드 차단(킬 스위치 OFF 면 no-op)
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +137,63 @@ class GenerateCoverRequest(BaseModel):
 # v215 — 보관함 source 화이트리스트
 COVER_SOURCE_WHITELIST = {"coverstudio", "coveredit", "upload"}
 
+# v3.377 — 이미지 AI 안전 기준 거절(OpenAI "rejected by the safety system" 등)은 서버 장애가 아니다.
+# 원문(영문·외부 서비스명)은 로그에만 두고, 앱에는 이유를 알 수 있는 한국어 안내 + code 로 돌려준다
+# (앱 인터셉터는 한국어 안내는 그대로 보여 주고 기술 문구만 "서버에 일시적인 문제"로 바꾼다).
+_IMAGE_SAFETY_MARKERS = ("safety system", "moderation_blocked", "content_policy", "content policy",
+                         "image_generation_user_error", "safety_violations")
+
+
+def _is_image_safety_rejection(e) -> bool:
+    s = str(e).lower()
+    return any(m in s for m in _IMAGE_SAFETY_MARKERS)
+
+
+_COVER_SAFETY_MSG = {
+    "cover": "이미지 안전 기준에 걸려 이 커버는 만들 수 없었어요. 사용한 ⭐는 돌려드렸어요. "
+             "분위기·장면 설명을 바꿔 다시 만들어 주세요.",
+    "cover_refine": "이미지 안전 기준에 걸려 이 수정 요청은 반영할 수 없었어요. 사용한 ⭐는 돌려드렸어요. "
+                    "표현을 바꿔 다시 요청해 주세요.",
+}
+
+
+# v3.234 S1 — 커버에 쓴 착장 기록(cover_sessions.character_snapshot). 본인 아티스트 permanent 시트만.
+_COVER_PERMANENT_SHEET_RE = re.compile(r"^characters/([^/]+)/([0-9a-f]{32})/sheet\.png$")
+_COVER_NO_PERSON_SHOTS = {"인물 없이"}
+
+
+async def _cover_character_snapshot(user_id: str, body, char_loaded: bool, items_at_load):
+    """v3.234 S1 — 커버 생성 성공 직후 그 커버에 쓴 아티스트 착장 스냅샷(시트 불변 복사).
+
+    반환 (snap|None, state). state 는 세션에 항상 기록(character_snapshot_state) — 곡에 커버를
+    붙일 때 v3.234 이후 세션은 구세션 추정(시트 수정 시각)을 하지 않게 하는 표식.
+    no_character(시트 미지정·로드 실패) · no_person(구도 '인물 없이') · not_permanent(가상 슬롯·
+    스냅샷 경로 등) · outfit_changed(생성 중 옷 변경) · failed · saved. 절대 raise 하지 않는다.
+    """
+    try:
+        cpath = (body.character_object_name or "").strip()
+        if not cpath or not char_loaded:
+            return None, "no_character"
+        if (body.shot or "").strip() in _COVER_NO_PERSON_SHOTS:
+            return None, "no_person"
+        m = _COVER_PERMANENT_SHEET_RE.match(cpath)
+        if not m or m.group(1) != user_id:
+            return None, "not_permanent"
+        from .tracks import _build_character_snapshot
+
+        snap = await _build_character_snapshot(get_mongo(), user_id, m.group(2))
+        if not snap or not snap.get("sheet_object_name_origin"):
+            return None, "failed"  # 시트 불변 복사 실패 — 가변 경로를 곡에 남기지 않는다
+        if items_at_load is not None and (snap.get("used_items") or []) != (items_at_load or []):
+            return None, "outfit_changed"
+        return snap, "saved"
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "[CoverOutfitSnap] build failed user=%s err=%s: %s",
+            (user_id or "")[:8], type(e).__name__, str(e)[:160],
+        )
+        return None, "failed"
+
 
 class GenerateMVRequest(BaseModel):
     title: str
@@ -153,6 +214,10 @@ async def upload_cover_background(
     file: UploadFile = File(...),
     current_user=Depends(get_current_user),
 ):
+    # v3.232 F6 — 어린이 배경 사진 업로드 차단(파일 읽기·저장 전). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "cover_photo")
+    if _kids_block is not None:
+        return _kids_block
     ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in ALLOWED_IMAGE_EXT:
         return JSONResponse(
@@ -164,9 +229,20 @@ async def upload_cover_background(
         return JSONResponse(status_code=400, content={"error": "이미지 크기는 10MB 이하여야 합니다."})
     if not contents:
         return JSONResponse(status_code=400, content={"error": "빈 파일입니다."})
+    # v3.326 — 실제 이미지인지 내용으로 확인(확장자만 보던 탓에 앱 경로 오류로 HTML 이 '사진'으로 저장돼 커버 생성 실패).
+    from ..services.openai_image import sniff_image_mime as _sniff, to_png_bytes as _to_png
+    if _sniff(contents) is None:
+        try:
+            contents = _to_png(contents)
+            ext = ".png"
+            logger.info("[upload] cover-background converted to png user=%s", current_user["id"][:8])
+        except Exception:
+            logger.warning("[upload] cover-background not an image user=%s len=%d head=%r",
+                           current_user["id"][:8], len(contents), contents[:12])
+            return JSONResponse(status_code=415, content={"error": "사진 파일을 읽지 못했어요. jpg·png·webp 사진으로 다시 올려 주세요."})
 
     object_name = "covers/bg/{}/{}{}".format(current_user["id"], uuid_lib.uuid4().hex, ext)
-    content_type = mimetypes.guess_type(file.filename or "")[0] or "image/jpeg"
+    content_type = mimetypes.guess_type("x" + ext)[0] or "image/jpeg"
     minio_client = get_minio()
     minio_client.put_object(
         bucket_name=settings.minio_bucket_images,
@@ -190,6 +266,10 @@ async def upload_image(
     current_user=Depends(get_current_user),
     conn=Depends(get_pg),
 ):
+    # v3.232 F6·F7 — 어린이 곡 커버·프로필 직접 사진 업로드 차단(type 무관, 파일 읽기·저장 전). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "photo", conn)
+    if _kids_block is not None:
+        return _kids_block
     # v197: 구 클라이언트 별칭('track') 수용 + 알 수 없는 값 계측
     norm_type, used_alias = _normalize_upload_image_type(type)
     if norm_type is None:
@@ -286,6 +366,26 @@ async def upload_image(
         return {"file_url": url, "object_name": object_name}
 
 
+# v3.227 (H-3) — 원본 얼굴 사진(characters/{uid}/original*, characters/temp/{uid}/original*)은
+# 무인증 범용 프록시(cover-preview·mv-preview)와 범용 presign 으로 내보내지 않는다.
+# 정본 열람 경로 = GET /api/character/preview/... (소유자·관리자 Authorization 헤더 필수).
+def _original_photo_owner(object_name: str) -> Optional[str]:
+    name = (object_name or "").strip()
+    parts = name.split("/")
+    if len(parts) == 3 and parts[0] == "characters" and parts[1] != "temp" and parts[2].startswith("original"):
+        return parts[1]
+    if len(parts) == 4 and parts[0] == "characters" and parts[1] == "temp" and parts[3].startswith("original"):
+        return parts[2]
+    return None
+
+
+def _suspicious_object_path(object_name: str) -> bool:
+    name = object_name or ""
+    if name.startswith("/") or "\\" in name:
+        return True
+    return any(seg in ("", ".", "..") for seg in name.split("/"))
+
+
 @router.get("/presigned-url")
 async def get_presigned_url(
     bucket: str = "images",
@@ -299,6 +399,17 @@ async def get_presigned_url(
     # TrustSquad(v138) — evidence/ 는 신고 증거 격리 보존 경로(어드민 전용). 동일 차단.
     if object_name.startswith(("faces/", "evidence/")):
         return JSONResponse(status_code=404, content={"error": "파일을 찾을 수 없습니다."})
+    # v3.227 (H-3) — 원본 얼굴 사진 presign 은 소유자·관리자만 (images 버킷).
+    if bucket == "images":
+        if _suspicious_object_path(object_name):
+            return JSONResponse(status_code=404, content={"error": "파일을 찾을 수 없습니다."})
+        _owner = _original_photo_owner(object_name)
+        if _owner is not None and str(current_user.get("id")) != _owner and current_user.get("role") != "admin":
+            logger.info(
+                "[PreviewGuard] presign original denied viewer=%s owner=%s",
+                str(current_user.get("id"))[:8], _owner[:8],
+            )
+            return JSONResponse(status_code=404, content={"error": "파일을 찾을 수 없습니다."})
 
     bucket_name = settings.minio_bucket_images if bucket == "images" else settings.minio_bucket_music
 
@@ -310,12 +421,45 @@ async def get_presigned_url(
     return {"url": url}
 
 
+def _cover_ref_image(data, obj: str, job) -> Optional[bytes]:
+    """v3.238 — 커버 참조 이미지(착장 제품컷) 정규화: png/jpeg/webp = 그대로, 그 외(GIF 등) = PNG 변환
+    (첫 프레임·RGBA), 변환 실패 = None(호출측이 그 참조만 빼고 커버 생성 계속). 원본 객체(S3)는 건드리지 않는다.
+
+    배경: 광고 제품컷 중 확장자 .jpg 인 실제 GIF 가 image/png 로 표기돼 OpenAI edits 가 400 "Invalid image data"
+    → 아티스트 포함 커버 전체 500(09-25 6건).
+    """
+    from ..services.openai_image import detect_image_mime, sniff_image_mime, to_png_bytes
+
+    if sniff_image_mime(data):
+        return data
+    mime = detect_image_mime(data) or "unknown"
+    jid = str(job["_id"]) if job else "-"
+    try:
+        png = to_png_bytes(data)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "[CoverRef] non-standard mime skipped key=%s mime=%s job=%s err=%s",
+            (obj or "")[:80], mime, jid, type(e).__name__,
+        )
+        return None
+    logger.warning(
+        "[CoverRef] non-standard mime converted key=%s mime=%s job=%s bytes=%d→%d",
+        (obj or "")[:80], mime, jid, len(data or b""), len(png),
+    )
+    return png
+
+
 @router.post("/generate-cover")
 async def generate_cover(
     body: GenerateCoverRequest,
     current_user=Depends(get_current_user),
+    x_gen_request_id: Optional[str] = Header(None),
 ):
-    """Generate AI cover image using Google Gemini or OpenAI GPT Image 2."""
+    """Generate AI cover image using Google Gemini or OpenAI GPT Image 2.
+
+    v3.228: 헤더 X-Gen-Request-Id(32hex, 선택) — 요청 원장(gen_jobs kind=cover, 그룹 image).
+    사용자당 이미지(커버+다듬기) 진행 중 1건(과금 전 409). 응답에 gen_job_id·request_id 가산.
+    """
     # v55: image_model 검증.
     norm_image_model = _normalize_image_model(body.image_model)
     if norm_image_model is None:
@@ -332,12 +476,12 @@ async def generate_cover(
             status_code=400,
             content={"error": "지원하지 않는 vocal_gender 입니다. (female, male, neutral)"},
         )
-    if norm_image_model == "nb_pro" and not settings.google_api_key:
+    if norm_image_model == "nb_pro" and not gemini_key():
         return JSONResponse(
             status_code=503,
             content={"error": "Google API 키가 설정되지 않았습니다."},
         )
-    if norm_image_model == "gpt_image_2" and not settings.openai_api_key:
+    if norm_image_model == "gpt_image_2" and not openai_configured():
         return JSONResponse(
             status_code=503,
             content={"error": "OpenAI API 키가 설정되지 않았습니다."},
@@ -350,18 +494,20 @@ async def generate_cover(
             content={"error": "곡 제목을 입력해주세요."},
         )
 
-    # TrustSquad(v139) — 스트라이크 생성 제한 게이트 (포인트 차감 전 403)
-    from ..services.strike_service import check_generation_allowed
-    denied = await check_generation_allowed(None, current_user["id"])
-    if denied:
-        return denied
+    _rj = gj.current_resume_job("cover")  # v3.287 재기동 재개 모드(게이트·과금 생략, 기존 원장에 기록)
+    if _rj is None:
+        # TrustSquad(v139) — 스트라이크 생성 제한 게이트 (포인트 차감 전 403)
+        from ..services.strike_service import check_generation_allowed
+        denied = await check_generation_allowed(None, current_user["id"])
+        if denied:
+            return denied
 
-    # v220 — 커버(image) 디렉터 피로 게이트 (⭐5 차감 **전** — 429 무과금).
-    # refine/revert 는 무과금이므로 미게이트·미카운트 (서버-FE 정책 일치).
-    from .fatigue import fatigue_gate_response
-    fatigued = await fatigue_gate_response(current_user["id"], director="image")
-    if fatigued:
-        return fatigued
+        # v220 — 커버(image) 디렉터 피로 게이트 (⭐5 차감 **전** — 429 무과금).
+        # refine/revert 는 무과금이므로 미게이트·미카운트 (서버-FE 정책 일치).
+        from .fatigue import fatigue_gate_response
+        fatigued = await fatigue_gate_response(current_user["id"], director="image")
+        if fatigued:
+            return fatigued
 
     # Points — 커버 AI 생성 선차감 (부족 시 402 차단, 실패 시 환불).
     # StarEcon(v158) — 단가는 POINT_COSTS 단일 소스 (cover: 2 → 5).
@@ -369,11 +515,37 @@ async def generate_cover(
     from ..services.points_service import POINT_COSTS, refund_points, spend_points
     cover_point_cost = POINT_COSTS["cover"]
     point_ref = uuid_lib.uuid4().hex
-    if not await spend_points(current_user["id"], "cover", cover_point_cost, point_ref):
-        return JSONResponse(
-            status_code=402,
-            content={"error": "포인트가 부족합니다 (필요: {})".format(cover_point_cost)},
+
+    # v3.228 — 요청 원장 + 이미지 진행 중 409(과금 전). 순서: 피로 429(위) → 409 → 잔액 402.
+    request_id = gj.normalize_request_id(x_gen_request_id)
+    _src_meta = (body.source or "").strip().lower()
+    if _rj is not None:
+        early, job = None, _rj
+        point_ref = _rj.get("point_ref") or point_ref
+        gj.logger.info("[CoverDedupe] resume kind=cover user=%s job=%s req=%s",
+                       gj.u8(current_user["id"]), str(_rj["_id"]), gj.r8(request_id))
+    else:
+        early, job = await gj.gate_and_begin(
+            current_user["id"], "cover", request_id,
+            meta={"title": title[:100], "image_model": norm_image_model,
+                  "source": _src_meta if _src_meta in COVER_SOURCE_WHITELIST else None,
+                  "has_character": bool(body.character_object_name)},
+            point_ref=point_ref, point_cost=cover_point_cost,
         )
+    if early is not None:
+        gj.logger.info("[CoverDedupe] early kind=cover status=%s user=%s req=%s",
+                       getattr(early, "status_code", "?"), gj.u8(current_user["id"]), gj.r8(request_id))
+        return early
+
+    if _rj is None:
+        if not await spend_points(current_user["id"], "cover", cover_point_cost, point_ref):
+            await gj.discard(job)
+            return JSONResponse(
+                status_code=402,
+                content={"error": "포인트가 부족합니다 (필요: {})".format(cover_point_cost)},
+            )
+        await gj.mark_charged(job)
+        await gj.set_resume(job, {"body": body.dict()})  # v3.287 재기동 재개 입력
 
     # Load character sheet if requested
     # v67-pre: 디버그 로그 강화 — character_object_name 수신 여부 + MinIO 로드 결과
@@ -411,6 +583,7 @@ async def generate_cover(
     # 고해상 근거. 시트 경로로 캐릭터 문서를 역조회(본인 소유), 실패해도 커버 생성은 계속(best-effort).
     outfit_item_images: list = []
     outfit_item_names: list = []
+    _outfit_items_at_load = None  # v3.234 S1 — 커버 참조에 쓴 착장(생성 중 옷 변경 감지용)
     if character_image_bytes:
         try:
             _mongo = get_mongo()
@@ -428,6 +601,7 @@ async def generate_cover(
                         {"used_items": 1, "name": 1},
                     )
             _items = (char_doc or {}).get("used_items") or []
+            _outfit_items_at_load = _items if char_doc else None
             _minio = get_minio()
             for _it in _items[:3]:
                 _obj = (_it or {}).get("image_object_name")
@@ -437,9 +611,14 @@ async def generate_cover(
                     _r = _minio.get_object(
                         bucket_name=settings.minio_bucket_images, object_name=_obj,
                     )
-                    outfit_item_images.append(_r.read())
+                    _raw = _r.read()
                     _r.close()
                     _r.release_conn()
+                    # v3.238 — png/jpeg/webp 가 아닌 제품컷(광고 GIF 등)은 PNG 로 변환, 실패 시 이 참조만 제외
+                    _raw = _cover_ref_image(_raw, _obj, job)
+                    if _raw is None:
+                        continue
+                    outfit_item_images.append(_raw)
                     outfit_item_names.append((_it.get("name") or "")[:80])
                 except Exception as _e:
                     logger.warning(
@@ -572,6 +751,11 @@ async def generate_cover(
             content_type="image/png",
         )
 
+        # v3.234 S1 — 이 커버에 쓴 착장 스냅샷(best-effort — 커버 생성은 절대 막지 않음)
+        _cover_char_snap, _cover_char_state = await _cover_character_snapshot(
+            current_user["id"], body, bool(character_image_bytes), _outfit_items_at_load,
+        )
+
         # v58: 신규 cover_sessions 도큐먼트 insert. 매 [다시 생성] 마다 신규
         # session 발급 (Q4 a — 옛 history 폐기). v0 entry 1개 + image_model 박제.
         cover_session_id: Optional[str] = None
@@ -607,7 +791,11 @@ async def generate_cover(
                 ],
                 "created_at": now_utc,
                 "updated_at": now_utc,
+                # v3.234 S1 — additive 최상위 필드(보관함·이력 응답 키셋 불변)
+                "character_snapshot_state": _cover_char_state,
             }
+            if _cover_char_snap:
+                session_doc["character_snapshot"] = _cover_char_snap
             result = await mongo.cover_sessions.insert_one(session_doc)
             cover_session_id = str(result.inserted_id)
             logger.info(
@@ -616,6 +804,16 @@ async def generate_cover(
                 current_user["id"],
                 norm_image_model,
             )
+            if _cover_char_snap:
+                logger.info(
+                    "[CoverOutfitSnap] session=%s cid=%s items=%d",
+                    cover_session_id, (_cover_char_snap.get("character_id") or "")[:8],
+                    len(_cover_char_snap.get("used_items") or []),
+                )
+            else:
+                logger.info(
+                    "[CoverOutfitSnap] session=%s state=%s", cover_session_id, _cover_char_state,
+                )
         except Exception as e:  # noqa: BLE001
             # 세션 insert 실패는 치명적이지 않음 (커버 자체는 이미 MinIO 에 저장됨).
             # 옛 클라이언트(v57 이하) 와도 호환 — cover_session_id 없이 응답.
@@ -631,6 +829,15 @@ async def generate_cover(
         from ..services.fatigue_service import on_generation_completed
         await on_generation_completed(current_user["id"], director="image")
 
+        # v3.394 [WeeklyMission] 커버 이미지에 내 아티스트를 넣어 만들기 — 본인 아티스트 시트 + 인물 구도로
+        # 생성 성공(착장 스냅샷 state saved/outfit_changed)한 커버 1장 = 1개. best-effort(커버 응답 불변).
+        if _cover_char_state in ("saved", "outfit_changed"):
+            try:
+                from ..services import weekly_missions as _wm
+                await _wm.record_progress(current_user["id"], "artist_in_cover", object_name)
+            except Exception:
+                logger.exception("[WeeklyMission] artist_in_cover hook failed user=%s", current_user["id"][:8])
+
         response_body = {
             "image_url": "/api/upload/cover-preview/{}".format(object_name),
             "object_name": object_name,
@@ -639,13 +846,40 @@ async def generate_cover(
         }
         if cover_session_id:
             response_body["cover_session_id"] = cover_session_id
+        if job:
+            response_body["gen_job_id"] = str(job["_id"])
+            response_body["request_id"] = request_id
+            await gj.finish(
+                job,
+                result={"cover_session_id": cover_session_id, "object_name": object_name,
+                        "image_url": response_body["image_url"], "image_model": norm_image_model},
+                response=response_body,
+            )
+            gj.logger.info("[CoverDedupe] done kind=cover user=%s job=%s session=%s",
+                           gj.u8(current_user["id"]), str(job["_id"]), cover_session_id or "-")
         return response_body
     except Exception as e:
         # Points — 생성 실패 시 선차감분 환불.
-        await refund_points(current_user["id"], "cover", cover_point_cost, point_ref)
+        _safety = _is_image_safety_rejection(e)
+        if _safety:
+            logger.warning("[CoverSafety] kind=cover user=%s rejected by image safety: %s",
+                           current_user["id"][:8], str(e)[:300])
+            _err = {"error": _COVER_SAFETY_MSG["cover"], "code": "content_policy"}
+        else:
+            _err = {"error": "커버 생성 실패: {}".format(str(e)[:200])}
+        if job:
+            # v3.228 — 원장 경유 1회 환불(원자 claim — sweep 과 경합해도 중복 없음)
+            _refunded = await gj.fail(
+                job, _COVER_SAFETY_MSG["cover"] if _safety else "cover_failed: {}".format(type(e).__name__),
+                refund=True)
+            gj.logger.info("[CoverDedupe] failed kind=cover user=%s job=%s refunded=%s",
+                           gj.u8(current_user["id"]), str(job["_id"]), _refunded)
+            _err.update({"gen_job_id": str(job["_id"]), "request_id": request_id})
+        else:
+            await refund_points(current_user["id"], "cover", cover_point_cost, point_ref)
         return JSONResponse(
             status_code=500,
-            content={"error": "커버 생성 실패: {}".format(str(e)[:200])},
+            content=_err,
         )
 
 
@@ -723,6 +957,10 @@ async def upload_feed_image(
     current_user=Depends(get_current_user),
 ):
     """v3.111 — 피드 첨부 이미지 업로드. 반환 object_name 을 피드 image 블록에 사용."""
+    # v3.232 F2 — 어린이 피드 사진 업로드 차단(파일 읽기 전). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "feed_image")
+    if _kids_block is not None:
+        return _kids_block
     user_tag = str(current_user["id"])[:8]
     content_type = (file.content_type or "").lower()
     ext_in = os.path.splitext(file.filename or "")[1].lower()
@@ -770,32 +1008,175 @@ async def upload_feed_image(
     }
 
 
+# ── v3.207 ⑥: DM 첨부 이미지 업로드 ────────────────────────────────────────
+# feed-image 계약 복제(동일 타입/15MB 상한/재인코딩 파이프라인) — 저장 경로만
+# dm/{user_id}/{uuid}.{ext} (images 버킷). 반환 object_name 을
+# POST /api/dm/conversations/{cid}/messages 의 image_object_name 에 사용.
+# 서빙은 cover-preview 프록시 재사용(browser_image_url).
+@router.post("/dm-image", status_code=201)
+async def upload_dm_image(
+    file: UploadFile = File(...),
+    current_user=Depends(get_current_user),
+):
+    """v3.207 — DM(CS 오류신고 포함) 첨부 이미지 업로드."""
+    # v3.232 F2 — 어린이 DM 사진 업로드 차단(공식 계정 대화 포함, 파일 읽기 전). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "dm_image")
+    if _kids_block is not None:
+        return _kids_block
+    user_tag = str(current_user["id"])[:8]
+    content_type = (file.content_type or "").lower()
+    ext_in = os.path.splitext(file.filename or "")[1].lower()
+    if content_type not in ALLOWED_FEED_IMAGE_TYPES and ext_in not in ALLOWED_IMAGE_EXT:
+        logger.info("[dm-img] type_invalid user=%s type=%s ext=%s", user_tag, content_type[:32], ext_in[:8])
+        return JSONResponse(status_code=400, content={"error": "지원하지 않는 이미지 형식입니다. (jpg/png/webp)"})
+
+    contents = await file.read()
+    if not contents:
+        return JSONResponse(status_code=400, content={"error": "빈 파일입니다."})
+    if len(contents) > FEED_IMAGE_MAX_SIZE:
+        logger.info("[dm-img] too_large user=%s bytes=%d", user_tag, len(contents))
+        return JSONResponse(status_code=400, content={"error": "이미지 크기는 15MB 이하여야 합니다."})
+    logger.info("[dm-img] enter user=%s type=%s bytes=%d", user_tag, content_type or ext_in, len(contents))
+
+    try:
+        processed, out_type, out_ext, width, height = _process_feed_image(contents)
+    except Exception as e:
+        logger.warning("[dm-img] process failed user=%s err=%s", user_tag, str(e)[:120])
+        return JSONResponse(status_code=400, content={"error": "이미지를 처리할 수 없습니다."})
+    logger.info(
+        "[dm-img] processed user=%s in=%d out=%d dim=%dx%d type=%s reencoded=%s",
+        user_tag, len(contents), len(processed), width, height, out_type, processed is not contents,
+    )
+
+    object_name = f"dm/{current_user['id']}/{uuid_lib.uuid4().hex}{out_ext}"
+    try:
+        get_minio().put_object(
+            bucket_name=settings.minio_bucket_images,
+            object_name=object_name,
+            data=io.BytesIO(processed),
+            length=len(processed),
+            content_type=out_type,
+        )
+    except Exception as e:
+        logger.error("[dm-img] minio put failed user=%s err=%s", user_tag, str(e)[:120])
+        return JSONResponse(status_code=500, content={"error": "이미지 저장에 실패했습니다."})
+    logger.info("[dm-img] ok user=%s obj=%s bytes=%d", user_tag, object_name, len(processed))
+
+    return {
+        "object_name": object_name,
+        "file_url": browser_image_url(object_name),
+        "width": width,
+        "height": height,
+    }
+
+
+# v3.275 [perf] — 커버 프록시 성능 수정.
+# 실측(2026-10-04): 커버가 전체 트래픽의 85~95%(하루 17~38GB, 장당 6~8MB 원본 PNG), 캐시 헤더 없음,
+# async 핸들러 안의 동기 S3 read 가 단일 이벤트 루프를 막아 커버 8장 동시 요청 시 /health 가
+# 0.0025s → 1.18s. 조치: ①S3 read·리사이즈를 to_thread 로 ②불변 캐시 헤더(+ETag/304)
+# ③`?w=` 목록용 WebP 썸네일(최초 1회 생성 후 thumbs/ 에 저장·재사용).
+_COVER_THUMB_WIDTHS = (160, 320, 640)
+# 파일명이 내용과 1:1 인 경로만 불변 캐시: 버전 경로(…/v2.png)·uuid·32hex 파일명.
+# 그 외(profiles/{uid}.png, covers/{uid}/album_{id}.png, covers/{uid}/{trackId}.png 등 **덮어쓰기 가능 키**)는
+# no-cache + ETag 재검증(본문 없는 304) — 교체한 이미지가 즉시 보이면서도 재다운로드는 없다.
+_IMMUTABLE_NAME_RE = re.compile(
+    r"(/v\d+\.(?:png|jpe?g|webp)$)"
+    r"|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:png|jpe?g|webp)$)"
+    r"|((?:^|/)[0-9a-f]{32}\.(?:png|jpe?g|webp)$)",
+    re.IGNORECASE,
+)
+
+
+def _cover_cache_control(object_name: str) -> str:
+    # profiles/{user_uuid}.png 는 파일명이 uuid 지만 **덮어쓰기 키**(프로필 교체) — 불변 캐시 금지
+    if object_name.startswith("profiles/"):
+        return "public, no-cache"
+    if _IMMUTABLE_NAME_RE.search(object_name):
+        return "public, max-age=31536000, immutable"
+    return "public, no-cache"
+
+
+def _stat_etag_sync(object_name: str) -> str:
+    st = get_minio().stat_object(bucket_name=settings.minio_bucket_images, object_name=object_name)
+    return str(getattr(st, "etag", "") or "").strip('"')
+
+
+def _read_object_sync(object_name: str) -> bytes:
+    resp = get_minio().get_object(bucket_name=settings.minio_bucket_images, object_name=object_name)
+    try:
+        return resp.read()
+    finally:
+        resp.close()
+        resp.release_conn()
+
+
+def _cover_thumb_sync(object_name: str, w: int, src_etag: str) -> bytes:
+    """썸네일 조회·생성(블로킹 — to_thread 전용). 저장 키에 원본 etag 포함 → 원본 교체 시 자동 무효."""
+    thumb_key = f"thumbs/w{w}/{src_etag[:16] or 'x'}/{object_name}.webp"
+    try:
+        return _read_object_sync(thumb_key)
+    except Exception:
+        pass
+    from PIL import Image, ImageOps
+    src = _read_object_sync(object_name)
+    img = Image.open(io.BytesIO(src))
+    img = ImageOps.exif_transpose(img)
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+    if img.width > w:
+        img = img.resize((w, max(1, round(img.height * w / img.width))), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", quality=82, method=4)
+    data = buf.getvalue()
+    try:
+        get_minio().put_object(
+            bucket_name=settings.minio_bucket_images, object_name=thumb_key,
+            data=io.BytesIO(data), length=len(data), content_type="image/webp",
+        )
+        logger.info("[cover-preview] thumb created w=%d bytes=%d src_bytes=%d", w, len(data), len(src))
+    except Exception as e:  # 저장 실패는 무해(다음 요청에 재생성)
+        logger.warning("[cover-preview] thumb save failed w=%d err=%s", w, str(e)[:120])
+    return data
+
+
 @router.get("/cover-preview/{object_name:path}")
-async def cover_preview(object_name: str):
+async def cover_preview(object_name: str, w: Optional[int] = None, if_none_match: Optional[str] = Header(None)):
     """Proxy cover image from MinIO for external access.
 
     v173: 무인증 유지(비로그인 홈 커버 노출), faces/·evidence/ 차단 유지.
     보강 — `..` 경로 차단, media_type 확장자 기반 guess (png 고정 → jpg/webp 오헤더 수정).
+    v3.275: 비차단 read + 불변 캐시 + `?w=160|320|640` WebP 썸네일(그 외 값은 원본).
     """
-    # v135 faces/ + v138 evidence/ — 백엔드 전용 경로 프록시 노출 금지.
-    if object_name.startswith(("faces/", "evidence/")):
+    # v135 faces/ + v138 evidence/ — 백엔드 전용 경로 프록시 노출 금지. (v3.275: thumbs/ 직접 접근도 차단)
+    if object_name.startswith(("faces/", "evidence/", "thumbs/")):
         return JSONResponse(status_code=404, content={"error": "이미지를 찾을 수 없습니다."})
     # v173: 경로 탈출(`..`) 차단 — profile/ad 프록시 관행과 정합.
     if ".." in object_name:
         logger.info("[cover-preview] blocked path traversal obj=%s", object_name)
         return JSONResponse(status_code=404, content={"error": "이미지를 찾을 수 없습니다."})
-    minio_client = get_minio()
+    # v3.227 (H-3) — 원본 얼굴 사진은 무인증 커버 프록시로 내보내지 않음.
+    if _suspicious_object_path(object_name) or _original_photo_owner(object_name) is not None:
+        logger.info("[PreviewGuard] cover-preview original/suspicious denied")
+        return JSONResponse(status_code=404, content={"error": "이미지를 찾을 수 없습니다."})
+    thumb_w = w if w in _COVER_THUMB_WIDTHS else 0
     try:
-        response = minio_client.get_object(
-            bucket_name=settings.minio_bucket_images,
-            object_name=object_name,
-        )
-        data = response.read()
-        response.close()
-        response.release_conn()
+        # 원본 HEAD(본문 없음) — 내용 기반 ETag. 존재 검증도 겸한다(없으면 아래 except → 404).
+        src_etag = await asyncio.to_thread(_stat_etag_sync, object_name)
+        etag = f'"{src_etag}-w{thumb_w}"'
+        headers = {"Cache-Control": _cover_cache_control(object_name), "ETag": etag}
+        if if_none_match and etag in if_none_match:
+            return Response(status_code=304, headers=headers)
+        if thumb_w:
+            try:
+                data = await asyncio.to_thread(_cover_thumb_sync, object_name, thumb_w, src_etag)
+                return Response(content=data, media_type="image/webp", headers=headers)
+            except Exception as e:
+                # 리사이즈 실패(비이미지·손상 등)는 원본으로 폴백
+                logger.warning("[cover-preview] thumb fallback obj=%s err=%s", object_name[-40:], str(e)[:120])
+        data = await asyncio.to_thread(_read_object_sync, object_name)
         # v173: 확장자 기반 media_type — 알 수 없으면 기존 기본값 png 유지.
         media_type = mimetypes.guess_type(object_name)[0] or "image/png"
-        return Response(content=data, media_type=media_type)
+        return Response(content=data, media_type=media_type, headers=headers)
     except Exception as e:
         logger.info("[cover-preview] 404 obj=%s err=%s", object_name, e)
         return JSONResponse(
@@ -846,10 +1227,26 @@ async def _load_cover_session(mongo, cover_session_id: str, user_id: str):
     return doc
 
 
+_REFINE_SESSION_LOCKS: dict = {}
+
+
+def _refine_session_lock(cover_session_id: str) -> asyncio.Lock:
+    """v3.228 — 세션별 [재조회 → 버전 산정 → 저장] 직렬화(단일 워커). 9/22 버전 경합 해소."""
+    lock = _REFINE_SESSION_LOCKS.get(cover_session_id)
+    if lock is None:
+        if len(_REFINE_SESSION_LOCKS) > 2000:
+            for k in [k for k, v in _REFINE_SESSION_LOCKS.items() if not v.locked()][:1000]:
+                _REFINE_SESSION_LOCKS.pop(k, None)
+        lock = asyncio.Lock()
+        _REFINE_SESSION_LOCKS[cover_session_id] = lock
+    return lock
+
+
 @router.post("/refine-cover")
 async def refine_cover(
     body: RefineCoverRequest,
     current_user=Depends(get_current_user),
+    x_gen_request_id: Optional[str] = Header(None),
 ):
     """v58: refine an existing cover image (image-to-image multi-turn).
 
@@ -857,6 +1254,10 @@ async def refine_cover(
     change request, saves the new PNG to MinIO under
     ``covers/refined/{user}/{session}/v{N}.png``, and appends a new entry to
     ``cover_sessions.cover_refine_history``.
+
+    v3.228: 요청 원장(gen_jobs kind=cover_refine, 그룹 image — 커버와 한 슬롯) + 진행 중 409(과금 전).
+    버전 번호는 세션 락 안에서 **세션을 다시 읽어** 산정(경합 덮어쓰기 0). MinIO·Mongo 저장
+    실패도 1회 환불(기존 무환불 버그 수정). 응답에 gen_job_id·request_id 가산.
     """
     # 길이 검증
     rp = (body.refine_prompt or "").strip()
@@ -895,12 +1296,12 @@ async def refine_cover(
         )
 
     # API 키 가드
-    if image_model == "nb_pro" and not settings.google_api_key:
+    if image_model == "nb_pro" and not gemini_key():
         return JSONResponse(
             status_code=503,
             content={"error": "Google API 키가 설정되지 않았습니다."},
         )
-    if image_model == "gpt_image_2" and not settings.openai_api_key:
+    if image_model == "gpt_image_2" and not openai_configured():
         return JSONResponse(
             status_code=503,
             content={"error": "OpenAI API 키가 설정되지 않았습니다."},
@@ -931,15 +1332,56 @@ async def refine_cover(
     from ..services.points_service import POINT_COSTS, refund_points, spend_points
     refine_cost = POINT_COSTS["cover_refine"]
     refine_point_ref = f"cover_refine:{body.cover_session_id}:{uuid_lib.uuid4().hex[:8]}"
-    if not await spend_points(current_user["id"], "cover_refine", refine_cost, refine_point_ref):
-        return JSONResponse(
-            status_code=402,
-            content={"error": "포인트가 부족합니다 (필요: {})".format(refine_cost)},
+
+    # v3.228 — 요청 원장 + 이미지 진행 중 409(과금 전 — 다듬기는 피로 게이트 없음: 409 → 402).
+    request_id = gj.normalize_request_id(x_gen_request_id)
+    _rj = gj.current_resume_job("cover_refine")  # v3.287 재기동 재개 모드
+    if _rj is not None:
+        early, job = None, _rj
+        refine_point_ref = _rj.get("point_ref") or refine_point_ref
+        gj.logger.info("[CoverDedupe] resume kind=cover_refine user=%s job=%s req=%s",
+                       gj.u8(current_user["id"]), str(_rj["_id"]), gj.r8(request_id))
+    else:
+        early, job = await gj.gate_and_begin(
+            current_user["id"], "cover_refine", request_id,
+            meta={"cover_session_id": body.cover_session_id,
+                  "base_version": session.get("current_version"), "image_model": image_model},
+            point_ref=refine_point_ref, point_cost=refine_cost,
         )
-    logger.info(
-        "[star-econ] cover_refine spend user=%s -%d ref=%s session=%s",
-        current_user["id"][:8], refine_cost, refine_point_ref, body.cover_session_id,
-    )
+    if early is not None:
+        gj.logger.info("[CoverDedupe] early kind=cover_refine status=%s user=%s session=%s req=%s",
+                       getattr(early, "status_code", "?"), gj.u8(current_user["id"]),
+                       body.cover_session_id, gj.r8(request_id))
+        return early
+
+    async def _refine_fail(status_code: int, err: dict, reason: str):
+        """생성·저장 실패 공통 — 1회 환불(원장 경유 또는 레거시 직접) + 오류 응답."""
+        if job:
+            _refunded = await gj.fail(job, reason, refund=True)
+            gj.logger.info("[CoverDedupe] failed kind=cover_refine user=%s job=%s reason=%s refunded=%s",
+                           gj.u8(current_user["id"]), str(job["_id"]), reason, _refunded)
+            err = dict(err, gen_job_id=str(job["_id"]), request_id=request_id)
+        else:
+            await refund_points(current_user["id"], "cover_refine", refine_cost, refine_point_ref)
+        logger.warning(
+            "[star-econ] cover_refine refund (%s) user=%s ref=%s",
+            reason, current_user["id"][:8], refine_point_ref,
+        )
+        return JSONResponse(status_code=status_code, content=err)
+
+    if _rj is None:
+        if not await spend_points(current_user["id"], "cover_refine", refine_cost, refine_point_ref):
+            await gj.discard(job)
+            return JSONResponse(
+                status_code=402,
+                content={"error": "포인트가 부족합니다 (필요: {})".format(refine_cost)},
+            )
+        await gj.mark_charged(job)
+        logger.info(
+            "[star-econ] cover_refine spend user=%s -%d ref=%s session=%s",
+            current_user["id"][:8], refine_cost, refine_point_ref, body.cover_session_id,
+        )
+        await gj.set_resume(job, {"body": body.dict()})  # v3.287 재기동 재개 입력
 
     # refine 호출
     try:
@@ -951,76 +1393,85 @@ async def refine_cover(
             image_model=image_model,
         )
     except Exception as e:  # noqa: BLE001
-        await refund_points(current_user["id"], "cover_refine", refine_cost, refine_point_ref)
-        logger.warning(
-            "[star-econ] cover_refine refund (generation failed) user=%s ref=%s",
-            current_user["id"][:8], refine_point_ref,
-        )
-        return JSONResponse(
-            status_code=500,
-            content={"error": "커버 수정 실패: {}".format(str(e)[:200])},
-        )
-
-    # 새 버전 번호 산정 — history 최신 version + 1
-    history = list(session.get("cover_refine_history") or [])
-    max_version = -1
-    for entry in history:
-        v = entry.get("version")
-        if isinstance(v, int) and v > max_version:
-            max_version = v
-    new_version = max_version + 1 if max_version >= 0 else 0
-
-    new_object_name = "covers/refined/{}/{}/v{}.png".format(
-        current_user["id"], body.cover_session_id, new_version
-    )
-
-    # MinIO 저장
-    try:
-        minio_client.put_object(
-            bucket_name=settings.minio_bucket_images,
-            object_name=new_object_name,
-            data=io.BytesIO(new_bytes),
-            length=len(new_bytes),
-            content_type="image/png",
-        )
-    except Exception as e:  # noqa: BLE001
-        return JSONResponse(
-            status_code=500,
-            content={"error": "이미지 저장 실패: {}".format(str(e)[:200])},
+        if _is_image_safety_rejection(e):
+            # v3.377 — 안전 기준 거절: 상태 코드(500)·환불 흐름은 그대로, 안내만 이유가 보이게
+            logger.warning("[CoverSafety] kind=cover_refine user=%s session=%s rejected by image safety: %s",
+                           current_user["id"][:8], body.cover_session_id, str(e)[:300])
+            return await _refine_fail(
+                500, {"error": _COVER_SAFETY_MSG["cover_refine"], "code": "content_policy"},
+                _COVER_SAFETY_MSG["cover_refine"],
+            )
+        return await _refine_fail(
+            500, {"error": "커버 수정 실패: {}".format(str(e)[:200])}, "generation failed",
         )
 
-    # history append + cap
-    now_utc = datetime.now(timezone.utc)
-    new_entry = {
-        "version": new_version,
-        "object_name": new_object_name,
-        "refine_prompt": rp,
-        "image_model": image_model,
-        "created_at": now_utc,
-    }
-    history.append(new_entry)
-    # cap 10 — 가장 옛 entry drop. version 번호는 단조 증가 유지.
-    if len(history) > COVER_REFINE_HISTORY_CAP:
-        history = history[-COVER_REFINE_HISTORY_CAP:]
+    # v3.228 — 세션 락 안에서 세션을 **다시 읽어** 버전 산정·저장(경합 시 v{N} 덮어쓰기 방지)
+    async with _refine_session_lock(body.cover_session_id):
+        try:
+            fresh = await _load_cover_session(mongo, body.cover_session_id, current_user["id"])
+        except Exception:  # noqa: BLE001
+            fresh = None
+        if fresh is not None:
+            session = fresh
 
-    # Mongo update
-    try:
-        await mongo.cover_sessions.update_one(
-            {"_id": ObjectId(body.cover_session_id)},
-            {
-                "$set": {
-                    "cover_object_name": new_object_name,
-                    "current_version": new_version,
-                    "cover_refine_history": history,
-                    "updated_at": now_utc,
-                }
-            },
+        # 새 버전 번호 산정 — history 최신 version + 1
+        history = list(session.get("cover_refine_history") or [])
+        max_version = -1
+        for entry in history:
+            v = entry.get("version")
+            if isinstance(v, int) and v > max_version:
+                max_version = v
+        new_version = max_version + 1 if max_version >= 0 else 0
+
+        new_object_name = "covers/refined/{}/{}/v{}.png".format(
+            current_user["id"], body.cover_session_id, new_version
         )
-    except Exception as e:  # noqa: BLE001
-        return JSONResponse(
-            status_code=500,
-            content={"error": "세션 업데이트 실패: {}".format(str(e)[:200])},
-        )
+
+        # MinIO 저장
+        try:
+            minio_client.put_object(
+                bucket_name=settings.minio_bucket_images,
+                object_name=new_object_name,
+                data=io.BytesIO(new_bytes),
+                length=len(new_bytes),
+                content_type="image/png",
+            )
+        except Exception as e:  # noqa: BLE001
+            return await _refine_fail(
+                500, {"error": "이미지 저장 실패: {}".format(str(e)[:200])}, "minio put failed",
+            )
+
+        # history append + cap
+        now_utc = datetime.now(timezone.utc)
+        new_entry = {
+            "version": new_version,
+            "object_name": new_object_name,
+            "refine_prompt": rp,
+            "image_model": image_model,
+            "created_at": now_utc,
+        }
+        history.append(new_entry)
+        # cap 10 — 가장 옛 entry drop. version 번호는 단조 증가 유지.
+        if len(history) > COVER_REFINE_HISTORY_CAP:
+            history = history[-COVER_REFINE_HISTORY_CAP:]
+
+        # Mongo update
+        try:
+            await mongo.cover_sessions.update_one(
+                {"_id": ObjectId(body.cover_session_id)},
+                {
+                    "$set": {
+                        "cover_object_name": new_object_name,
+                        "current_version": new_version,
+                        "cover_refine_history": history,
+                        "updated_at": now_utc,
+                    }
+                },
+            )
+        except Exception as e:  # noqa: BLE001
+            return await _refine_fail(
+                500, {"error": "세션 업데이트 실패: {}".format(str(e)[:200])}, "session update failed",
+            )
 
     logger.info(
         "[RefineCover] session=%s user=%s prompt_len=%d image_model=%s new_version=%d",
@@ -1031,12 +1482,24 @@ async def refine_cover(
         new_version,
     )
 
-    return {
+    response_body = {
         "cover_object_name": new_object_name,
         "image_url": "/api/upload/cover-preview/{}".format(new_object_name),
         "current_version": new_version,
         "cover_refine_history": [_serialize_history_entry(e) for e in history],
     }
+    if job:
+        response_body["gen_job_id"] = str(job["_id"])
+        response_body["request_id"] = request_id
+        await gj.finish(
+            job,
+            result={"cover_session_id": body.cover_session_id, "cover_object_name": new_object_name,
+                    "image_url": response_body["image_url"], "current_version": new_version},
+            response=response_body,
+        )
+        gj.logger.info("[CoverDedupe] done kind=cover_refine user=%s job=%s session=%s v=%d",
+                       gj.u8(current_user["id"]), str(job["_id"]), body.cover_session_id, new_version)
+    return response_body
 
 
 @router.post("/revert-cover")
@@ -1306,7 +1769,12 @@ async def generate_mv(
 
     Returns a job_id for polling via /mv-status/{job_id}.
     """
-    if not settings.google_api_key:
+    # v3.428: 이 옛 경로는 Veo 전용이라 사용 중지(Veo 폐기). 쓰는 화면 없음 — MV 는 /api/mv/jobs 사용.
+    return JSONResponse(
+        status_code=410,
+        content={"error": "이 MV 생성 경로는 종료되었습니다. 새 MV 만들기를 이용해 주세요."},
+    )
+    if not gemini_key():
         return JSONResponse(
             status_code=503,
             content={"error": "Google API 키가 설정되지 않았습니다."},
@@ -1435,6 +1903,10 @@ async def mv_preview(object_name: str):
     # v135 faces/ + v138 evidence/ — 백엔드 전용 경로 프록시 노출 금지.
     if object_name.startswith(("faces/", "evidence/")):
         return JSONResponse(status_code=404, content={"error": "파일을 찾을 수 없습니다."})
+    # v3.227 (H-3) — 원본 얼굴 사진은 무인증 MV 프록시로 내보내지 않음.
+    if _suspicious_object_path(object_name) or _original_photo_owner(object_name) is not None:
+        logger.info("[PreviewGuard] mv-preview original/suspicious denied")
+        return JSONResponse(status_code=404, content={"error": "파일을 찾을 수 없습니다."})
     minio_client = get_minio()
     try:
         response = minio_client.get_object(
@@ -1459,3 +1931,25 @@ async def mv_preview(object_name: str):
             status_code=404,
             content={"error": "파일을 찾을 수 없습니다."},
         )
+
+
+
+# ─── v3.287 재기동 자동 재개 등록(대표 확정 10-06) ─────────────────────────────
+async def _resume_cover(doc: dict):
+    r = doc.get("resume") or {}
+    return await generate_cover(
+        body=GenerateCoverRequest(**(r.get("body") or {})),
+        current_user={"id": doc["user_id"]}, x_gen_request_id=doc.get("request_id"),
+    )
+
+
+async def _resume_cover_refine(doc: dict):
+    r = doc.get("resume") or {}
+    return await refine_cover(
+        body=RefineCoverRequest(**(r.get("body") or {})),
+        current_user={"id": doc["user_id"]}, x_gen_request_id=doc.get("request_id"),
+    )
+
+
+gj.register_resumer("cover", _resume_cover)
+gj.register_resumer("cover_refine", _resume_cover_refine)

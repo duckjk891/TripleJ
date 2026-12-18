@@ -27,6 +27,7 @@ import anthropic
 import httpx
 
 from ..config import settings
+from .ai_providers import gemini_post, make_anthropic_client
 from ..database.minio import get_minio
 from ..database.mongodb import get_mongo
 from .claude_cache import cached_system, log_cache_usage
@@ -753,9 +754,9 @@ async def extract_character_description_from_cover(cover_bytes: Optional[bytes])
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 256},
         }
         async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
+            resp = await gemini_post(
+                client,
                 GEMINI_VIDEO_PROMPT_URL,
-                params={"key": settings.google_api_key},
                 json=payload,
             )
         if resp.status_code != 200:
@@ -795,7 +796,7 @@ async def generate_video_prompts_from_images(
     lyrics_segment: str = "",
     scene_number: int = 1,
     model: str = "gemini-2.5-pro",
-    video_model: str = "veo",
+    video_model: str = "seedance",
     has_character: bool = False,
     duration: float = 5.0,
     scene_event: Optional[dict] = None,
@@ -938,9 +939,9 @@ async def generate_video_prompts_from_images(
 
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(
+                resp = await gemini_post(
+                    client,
                     GEMINI_VIDEO_PROMPT_URL,
-                    params={"key": settings.google_api_key},
                     json=payload,
                 )
                 resp.raise_for_status()
@@ -1013,7 +1014,7 @@ def _get_anthropic_client():
     """Get or create the AsyncAnthropic client (singleton)."""
     global _mv_anthropic_client
     if _mv_anthropic_client is None:
-        _mv_anthropic_client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
+        _mv_anthropic_client = make_anthropic_client()
     return _mv_anthropic_client
 
 
@@ -1115,9 +1116,9 @@ async def analyze_music_structure(
     }
 
     async with httpx.AsyncClient(timeout=180.0) as client:
-        resp = await client.post(
-            GEMINI_AUDIO_URL,
-            params={"key": settings.google_api_key},
+        resp = await gemini_post(
+            client,
+            GEMINI_AUDIO_URL, retry=False,
             json=payload,
         )
 
@@ -1125,9 +1126,9 @@ async def analyze_music_structure(
         logger.warning("Gemini audio analysis 429, waiting 30s before retry...")
         await asyncio.sleep(30)
         async with httpx.AsyncClient(timeout=180.0) as client:
-            resp = await client.post(
-                GEMINI_AUDIO_URL,
-                params={"key": settings.google_api_key},
+            resp = await gemini_post(
+                client,
+                GEMINI_AUDIO_URL, retry=False,
                 json=payload,
             )
 
@@ -1931,8 +1932,8 @@ async def _generate_brainstorm_gemini(
         },
     }
     async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(
-            url, params={"key": settings.google_api_key}, json=payload,
+        resp = await gemini_post(
+            client, url, json=payload, retry=False,  # 상위 _generate_brainstorm 2회 루프
         )
         resp.raise_for_status()
         data = resp.json()
@@ -3537,9 +3538,9 @@ async def _generate_scenario_gemini(
     }
 
     async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(
-            url,
-            params={"key": settings.google_api_key},
+        resp = await gemini_post(
+            client,
+            url, retry=False,  # 상위 시나리오 재시도 경로(temperature 상향)
             json=payload,
         )
         resp.raise_for_status()
@@ -4805,7 +4806,7 @@ def _get_video_image_prompt_guide(video_model: str) -> str:
 
 def _build_scene_prompt_messages(
     scenes_input, title, genre, mood, scenario, user_scene_prompt,
-    video_model="veo", asset_keys=None, location_name=None,
+    video_model="seedance", asset_keys=None, location_name=None,
     narrative=None, scenario_events=None, emotional_core=None,
     premise=None, character_states=None,
 ):
@@ -4920,7 +4921,7 @@ def _parse_scene_prompts_raw(raw: str) -> list:
 
 async def _generate_scene_prompts_openai(
     scenes_input, title, genre, mood, scenario, user_scene_prompt, model_name=None,
-    video_model="veo", asset_keys=None, location_name=None,
+    video_model="seedance", asset_keys=None, location_name=None,
     narrative=None, scenario_events=None, emotional_core=None,
     premise=None, character_states=None,
 ):
@@ -4965,7 +4966,7 @@ async def _generate_scene_prompts_openai(
 
 async def _generate_scene_prompts_claude(
     scenes_input, title, genre, mood, scenario, user_scene_prompt, model_name="claude-opus-4-6",
-    video_model="veo", asset_keys=None, location_name=None,
+    video_model="seedance", asset_keys=None, location_name=None,
     narrative=None, scenario_events=None, emotional_core=None,
     premise=None, character_states=None,
 ):
@@ -5040,7 +5041,7 @@ async def generate_scene_prompts_only(
     scenario: Optional[str] = None,
     user_scene_prompt: Optional[str] = None,
     models: list = None,
-    video_model: str = "veo",
+    video_model: str = "seedance",
     asset_keys: Optional[list] = None,
     location_name: Optional[str] = None,
     narrative: Optional[str] = None,
@@ -5288,9 +5289,9 @@ async def generate_scene_image(
     }
 
     async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(
-            GEMINI_IMAGE_URL,
-            params={"key": settings.google_api_key},
+        resp = await gemini_post(
+            client,
+            GEMINI_IMAGE_URL, retry=False,
             json=payload,
         )
 
@@ -5299,9 +5300,9 @@ async def generate_scene_image(
         logger.warning("Gemini 429 rate limit, waiting 30s before retry...")
         await asyncio.sleep(30)
         async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(
-                GEMINI_IMAGE_URL,
-                params={"key": settings.google_api_key},
+            resp = await gemini_post(
+                client,
+                GEMINI_IMAGE_URL, retry=False,
                 json=payload,
             )
 
@@ -5347,6 +5348,8 @@ async def start_scene_video(
         lyrics_segment:     lipsync 가사
         scene_type:         drama | lipsync
     """
+    # v3.428: Veo 사용 중지(씨댄스·클링만). 호출 경로는 normalize_video_model 로 막혀 있고, 남은 호출이 있으면 즉시 실패.
+    raise RuntimeError("Veo 영상 생성은 사용 중지되었습니다 (v3.428).")
     desc_clean = (description or "").strip()
     camera_text = (video_prompt or "").strip()
 

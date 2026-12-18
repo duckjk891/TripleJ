@@ -17,6 +17,14 @@ from ..config import settings
 
 logger = logging.getLogger(__name__)
 
+# v3.360 [Governance] Sync Labs 사용 중지(대표 10-14 결정) — 사용자 음원을 외부 AI 로 보내지 않는 원칙·처리방침 미기재 업체.
+# 모든 외부 전송은 아래 _sync_create_with_files 를 거치므로 여기서 막는다(MV 립싱크 자동 단계·재시도 모두).
+SYNC_LABS_ENABLED = False
+
+
+class SyncLabsDisabled(RuntimeError):
+    pass
+
 
 SYNC_API_BASE = "https://api.sync.so/v2"
 
@@ -30,6 +38,9 @@ async def _sync_create_with_files(
     model: str,
     options: dict | None = None,
 ) -> str:
+    if not SYNC_LABS_ENABLED:
+        logger.warning("[SyncLabs] blocked — disabled by policy (no external audio send)")
+        raise SyncLabsDisabled("Sync Labs 사용이 중지되었습니다.")
     """POST /v2/generate with multipart. Returns job id."""
     if len(video_bytes) > SYNC_MAX_UPLOAD_BYTES:
         raise ValueError(

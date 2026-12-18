@@ -28,6 +28,7 @@ from ..config import settings
 from ..database.minio import get_minio
 from ..database.mongodb import get_mongo
 from ..services.media_urls import browser_image_url
+from ..services import age_rating  # age1
 from ..models.album import (
     AlbumCoverGenerateBody,
     AlbumCreate,
@@ -67,7 +68,10 @@ def _serialize_track(doc: dict) -> dict:
     for key in ("created_at", "updated_at"):
         if key in doc and isinstance(doc[key], datetime):
             doc[key] = doc[key].isoformat()
-    doc["artist_name"] = doc.get("uploader_nickname") or "AI"
+    # v3.229 N3 — v236 규칙 통일: 곡의 가수명(아티스트) 우선, 없으면 기획사명(닉네임) 폴백
+    doc["artist_name"] = doc.get("artist_name") or doc.get("uploader_nickname") or "AI"
+    # v3.229 N4 — 앱 재생 큐 개명 즉시 반영용(문자열, 없으면 null — 키 항상 존재)
+    doc["character_id"] = str(doc["character_id"]) if doc.get("character_id") else None
     # Presign cover for embedded tracks too — clients render straight from this.
     cover_obj = doc.get("cover_image_url")
     doc["cover_image"] = _presign_cover(cover_obj) if cover_obj else None
@@ -98,6 +102,9 @@ def _serialize_album(
         "cover_image": _presign_cover(cover_obj),
         "cover_source": doc.get("cover_source") or "auto",
         "is_public": bool(doc.get("is_public", True)),
+        # age1 — 앨범(제목·커버) 연령 등급. null = 미분류(15로 간주), age_blocked = 19 공개 차단(소유자 사유 표시용)
+        "age_rating": doc.get("age_rating"),
+        "age_blocked": bool(doc.get("age_blocked", False)),
         "release_date": created_iso,
         "track_count": len(doc.get("track_ids") or []),
         "tracks": tracks if include_tracks else None,
@@ -166,12 +173,14 @@ async def _borrow_cover_from_first_track(
 
 @router.get("/")
 async def list_albums(
+    request: Request,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
 ):
     """List all public albums, paginated by created_at desc."""
     mongo = get_mongo()
     query = {"is_public": True}
+    query.update(age_rating.mongo_filter(await age_rating.viewer_max_from_request(request)))  # age1
     total = await mongo.albums.count_documents(query)
     cursor = (
         mongo.albums.find(query)
@@ -192,11 +201,12 @@ async def list_albums(
 
 
 @router.get("/latest")
-async def latest_albums(limit: int = Query(20, ge=1, le=100)):
+async def latest_albums(request: Request, limit: int = Query(20, ge=1, le=100)):
     """Latest N public albums (created_at desc)."""
     mongo = get_mongo()
+    _aq = age_rating.mongo_filter(await age_rating.viewer_max_from_request(request))  # age1
     cursor = (
-        mongo.albums.find({"is_public": True})
+        mongo.albums.find({"is_public": True, **_aq})
         .sort("created_at", -1)
         .limit(limit)
     )
@@ -347,6 +357,7 @@ async def create_album(
         "updated_at": now,
     }
     await mongo.albums.insert_one(doc)
+    age_rating.kick()  # age1
     logger.info(
         "[Albums] created album=%s user=%s tracks=%d cover_source=%s",
         str(album_id_to_use), user_id, len(parsed_ids), final_cover_source,
@@ -375,6 +386,10 @@ async def update_album(
     update_data = {k: v for k, v in body.dict().items() if v is not None}
     if not update_data:
         return JSONResponse(status_code=400, content={"error": "수정할 항목이 없습니다."})
+    # age1 — 19 등급 차단 앨범은 소유자가 공개로 바꿀 수 없다
+    if update_data.get("is_public") is True and doc.get("age_blocked") and age_rating.block19_active():
+        return JSONResponse(status_code=403, content={
+            "error": age_rating.AGE_BLOCKED_OWNER_MESSAGE, "code": age_rating.AGE_RESTRICTED_CODE, "age_rating": "19"})
     update_data["updated_at"] = datetime.now(timezone.utc)
 
     logger.info(
@@ -382,6 +397,7 @@ async def update_album(
         current_user["id"], album_id, len(update_data) - 1,
     )
     await mongo.albums.update_one({"_id": ObjectId(album_id)}, {"$set": update_data})
+    age_rating.kick()  # age1 — 제목·공개 전환
     updated = await mongo.albums.find_one({"_id": ObjectId(album_id)})
     tracks = await _load_tracks_ordered(mongo, updated.get("track_ids") or [])
     return _serialize_album(updated, include_tracks=True, tracks=[_serialize_track(t) for t in tracks])
@@ -641,6 +657,7 @@ async def update_cover(
             "updated_at": datetime.now(timezone.utc),
         }},
     )
+    age_rating.kick()  # age1 — 커버 변경
     updated = await mongo.albums.find_one({"_id": ObjectId(album_id)})
     tracks = await _load_tracks_ordered(mongo, updated.get("track_ids") or [])
     return _serialize_album(updated, include_tracks=True, tracks=[_serialize_track(t) for t in tracks])
@@ -820,12 +837,23 @@ async def get_album(album_id: str, request: Request):
     if not doc:
         return JSONResponse(status_code=404, content={"error": "앨범을 찾을 수 없습니다."})
 
+    # age1 — 앨범 등급 초과·19 차단은 '비공개' 대신 '연령 제한'(소유자 통과)
+    _ag = await age_rating.gate(doc, None, request, owner_field="owner_id")
+    if _ag is not None:
+        return _ag
+
     if not doc.get("is_public", True):
         viewer_id = _soft_resolve_viewer_id(request)
         if viewer_id != doc.get("owner_id"):
             return JSONResponse(status_code=403, content={"error": "비공개 앨범입니다."})
 
     tracks = await _load_tracks_ordered(mongo, doc.get("track_ids") or [])
+    # age1 — 남의 앨범: 19 차단 곡·보는 사람 등급 초과 곡은 뺀다(본인 곡은 그대로). 필터 OFF 면 무변경.
+    if age_rating.filter_enabled():
+        _vid = _soft_resolve_viewer_id(request)
+        if _vid != doc.get("owner_id"):
+            _lvl = await age_rating.viewer_max_rating(_vid)
+            tracks = [t for t in tracks if age_rating.visible_to(t, _lvl, _vid)]
     return _serialize_album(
         doc,
         include_tracks=True,

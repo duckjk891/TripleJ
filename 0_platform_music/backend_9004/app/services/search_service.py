@@ -3,7 +3,7 @@ track search, plus the RRF fusion that merges it with pgvector semantic results.
 
 Track bodies live in MongoDB; this module keeps a lightweight searchable mirror
 of each public track in the ES `tracks` index (title / lyrics / prompt / tags /
-genre / mood + is_public). The route layer (routes/tracks.py) calls:
+genre / mood / categories(v3.231) + is_public). The route layer (routes/tracks.py) calls:
 
 - es_index_track(doc)        -> best-effort upsert of one track into ES
 - es_search(query, k)        -> BM25 + fuzzy multi_match -> ranked [track_id]
@@ -172,6 +172,10 @@ TRACKS_INDEX_BODY = {
             # v169 — artist (Mongo `uploader_nickname`). 아티스트명 검색이 ES 를 전혀
             # 타지 못하고 regex 폴백에만 의존하던 실버그 픽스. 최상위 부스트 대상.
             "artist": _ko_text_field(),
+            # v3.231 S1 — 느낌 카테고리(Mongo `categories`, constants/categories.py 고정 10종:
+            # 로맨스·운동 …). 느낌 칩으로만 보이던 분류를 검색어로도 찾게 한다
+            # ("로맨스" 입력 0건 → 카테고리 일치 곡 상위). 기존 인덱스엔 put_mapping 가산.
+            "categories": _ko_text_field(),
             # v169 — play_count mirror for function_score popularity boosting.
             "play_count": {"type": "integer"},
             "is_public": {"type": "boolean"},
@@ -187,6 +191,17 @@ def _as_text(val) -> str:
     if isinstance(val, (list, tuple)):
         return " ".join(str(x) for x in val if x)
     return str(val)
+
+
+def _categories_list(val) -> list:
+    """v3.231 S1 — Mongo `categories`(list[str], 레거시 문자열·None 허용) → list[str]. never raise."""
+    if not val:
+        return []
+    if isinstance(val, str):
+        val = [val]
+    if not isinstance(val, (list, tuple)):
+        return []
+    return [str(x).strip() for x in val if x and str(x).strip()]
 
 
 def _track_to_doc(doc: dict) -> dict:
@@ -205,6 +220,10 @@ def _track_to_doc(doc: dict) -> dict:
         # v236a — 곡에 기록된 아티스트명(가수, 예: 펄킴)도 함께 색인 — 기획사명(닉네임)과
         # 어느 쪽으로 검색해도 매치 (필드 없는 레거시 곡은 닉네임만).
         "artist": _as_text([x for x in (doc.get("artist_name"), doc.get("uploader_nickname")) if x]),
+        # v3.231 S1 — 느낌 카테고리(list[str]). 키는 항상 기록(분류 없음·비공개도 `[]`) —
+        # 기동 자가 치유가 `categories` 키 유무로 v3.231 이전 문서를 판별하므로 키가 빠지면
+        # 매 기동 전체 재색인이 된다. 리스트 그대로 색인(카테고리 경계를 넘는 구절 매치 방지).
+        "categories": _categories_list(doc.get("categories")),
         "play_count": int(doc.get("play_count") or 0),
         "is_public": bool(doc.get("is_public", False)),
     }
@@ -317,6 +336,10 @@ async def backfill_es_if_needed(es, mongo_db, force: bool = False) -> dict:
         "errors": 0,
         "skipped": False,
         "orphans_removed": 0,
+        "es_public_count": None,  # v3.231 — 공개 문서 수(드리프트 판정, 미측정 None)
+        "stale_public": None,     # v3.231 — Mongo 공개인데 ES 비공개/없음 수
+        "reverse_public": None,   # v3.231 — ES 공개인데 Mongo 비공개/없음 수
+        "reverse_fixed": 0,       # v3.231 — 재색인 끝에 비공개로 갱신/삭제한 문서 수
     }
     if es is None or mongo_db is None:
         logger.warning(
@@ -375,23 +398,63 @@ async def backfill_es_if_needed(es, mongo_db, force: bool = False) -> dict:
 
     need = force or (es_count < mongo_public_count)
 
-    # v169 migration auto-detect — adding `artist`/`play_count` to the mapping
-    # (put_mapping) does NOT touch already-indexed documents, and the count-based
-    # skip above would leave them without the new fields forever. Sample one doc:
-    # if its _source lacks the `artist` key the index predates v169 → one-off
-    # force reindex from Mongo. Idempotent: after that reindex every _source has
-    # the key, so this never triggers again.
-    if not need and es_count > 0:
+    # v3.231 S1 — 공개 상태 드리프트: 문서 수만 비교하면(28 ≥ 27) Mongo 공개곡이
+    # ES 에 is_public=false 로 남은 경우(비공개 생성 → 공개 전환, PUT /tracks 가 ES 를
+    # 갱신하지 않던 v3.231 이전 경로)를 못 잡는다. ES 공개 문서 id 집합과 Mongo 공개곡 id
+    # 집합을 직접 비교한다:
+    #   stale   = Mongo 공개인데 ES 에 없거나 is_public=false  → 공개곡 upsert 로 교정
+    #   reverse = ES 공개인데 Mongo 비공개(또는 없음)         → 재색인 끝에 비공개 문서로 갱신
+    #             (게시 경로가 비공개 곡도 is_public=false 로 색인하는 기존 방식과 동일) / 삭제
+    # 어느 쪽이든 재색인 1회로 양방향 모두 고쳐지므로 다음 기동엔 재발하지 않는다.
+    # 두 검사(공개 드리프트·샘플 키)는 서로 독립으로 모두 수행해 원인 로그를 각각 남긴다
+    # (force 재색인이면 생략). 어느 하나라도 걸리면 공개곡 전체 재색인 1회.
+    probe = (not force) and es_count > 0
+    if probe:
         try:
-            sample = await es.search(
-                index=ES_TRACKS_INDEX, body={"size": 1, "query": {"match_all": {}}}
-            )
-            sample_hits = sample.get("hits", {}).get("hits", [])
-            if sample_hits and "artist" not in (sample_hits[0].get("_source") or {}):
+            es_pub_ids = await _es_public_ids(es)
+            mongo_pub_ids = await _mongo_public_ids(mongo_db)
+            stale = len(mongo_pub_ids - es_pub_ids)
+            reverse = len(es_pub_ids - mongo_pub_ids)
+            result["es_public_count"] = len(es_pub_ids)
+            result["stale_public"] = stale
+            result["reverse_public"] = reverse
+            if stale or reverse:
                 need = True
                 logger.info(
-                    "[search.es.migrate] sample doc missing 'artist' -> force full reindex (v169)"
+                    "[search.es.heal] public drift es_public=%d mongo_public=%d stale=%d reverse=%d -> force full reindex (v3.231)",
+                    len(es_pub_ids), len(mongo_pub_ids), stale, reverse,
                 )
+        except Exception as e:
+            logger.warning("[search.es.heal] public drift probe failed: %s", e)
+
+    # v169 migration auto-detect — adding `artist`/`play_count` to the mapping
+    # (put_mapping) does NOT touch already-indexed documents, and the count-based
+    # skip above would leave them without the new fields forever. Sample docs:
+    # if a _source lacks the `artist` key the index predates v169 → one-off
+    # force reindex from Mongo. Idempotent: after that reindex every _source has
+    # the key, so this never triggers again.
+    # v3.231 S1 — 같은 방식으로 `categories` 키도 검사. 샘플은 **공개 문서만**(재색인은
+    # 공개곡만 하므로, 비공개 옛 문서를 샘플로 집으면 매 기동 재색인이 반복된다) 최대
+    # 200건(코퍼스 수십 건 — 1건 샘플은 일부만 옛 문서인 경우를 놓친다).
+    if probe:
+        try:
+            sample = await es.search(
+                index=ES_TRACKS_INDEX,
+                # _source 필터 없이 전체(빈 배열 키가 필터링으로 빠져 오판하지 않도록).
+                body={"size": 200, "query": {"term": {"is_public": True}}},
+            )
+            sample_hits = sample.get("hits", {}).get("hits", [])
+            for missing_key, tag in (("artist", "v169"), ("categories", "v3.231")):
+                n_missing = sum(
+                    1 for h in sample_hits if missing_key not in (h.get("_source") or {})
+                )
+                if n_missing:
+                    need = True
+                    logger.info(
+                        "[search.es.migrate] sample doc missing '%s' n=%d/%d -> force full reindex (%s)",
+                        missing_key, n_missing, len(sample_hits), tag,
+                    )
+                    break
         except Exception as e:
             logger.warning("[search.es.migrate] sample probe failed: %s", e)
 
@@ -405,6 +468,7 @@ async def backfill_es_if_needed(es, mongo_db, force: bool = False) -> dict:
         return result
 
     ok = err = 0
+    reindexed_ids: set = set()
     try:
         cursor = mongo_db.tracks.find({"is_public": True})
         async for doc in cursor:
@@ -412,6 +476,7 @@ async def backfill_es_if_needed(es, mongo_db, force: bool = False) -> dict:
             try:
                 await es.index(index=ES_TRACKS_INDEX, id=track_id, document=_track_to_doc(doc))
                 ok += 1
+                reindexed_ids.add(track_id)
             except Exception as e:
                 err += 1
                 logger.error("[search.es.heal] track_id=%s reindex failed: %s", track_id, e)
@@ -422,6 +487,12 @@ async def backfill_es_if_needed(es, mongo_db, force: bool = False) -> dict:
     except Exception as e:
         logger.error("[search.es.heal] reindex cursor failed: %s", e)
 
+    # v3.231 S1 — 역방향(ES 공개·Mongo 비공개/삭제) 정리. 이것이 없으면 그런 옛 문서
+    # (categories 키 없음)가 공개 샘플 검사에 매번 걸려 매 기동 전체 재색인이 된다.
+    fixed, rerr = await _fix_reverse_public(es, mongo_db, reindexed_ids)
+    result["reverse_fixed"] = fixed
+    err += rerr
+
     result["reindexed"] = ok
     result["errors"] = err
     result["ok"] = err == 0
@@ -430,6 +501,65 @@ async def backfill_es_if_needed(es, mongo_db, force: bool = False) -> dict:
         es_count, mongo_public_count, ok, err, force,
     )
     return result
+
+
+async def _es_public_ids(es) -> set:
+    """v3.231 — ES `is_public=true` 문서 id 집합(코퍼스 수십~수백 건, size 10000)."""
+    resp = await es.search(
+        index=ES_TRACKS_INDEX,
+        body={"size": 10000, "_source": ["track_id"], "query": {"term": {"is_public": True}}},
+    )
+    return {str(h.get("_id")) for h in resp.get("hits", {}).get("hits", []) if h.get("_id")}
+
+
+async def _mongo_public_ids(mongo_db) -> set:
+    """v3.231 — Mongo 공개곡 id 집합."""
+    out: set = set()
+    async for d in mongo_db.tracks.find({"is_public": True}, {"_id": 1}):
+        out.add(str(d["_id"]))
+    return out
+
+
+async def _fix_reverse_public(es, mongo_db, public_ids: set) -> tuple:
+    """v3.231 — ES 에 공개로 남았지만 Mongo 에선 공개가 아닌 문서를 바로잡는다. never raise.
+
+    public_ids = 방금 upsert 한 Mongo 공개곡 id. 그 밖의 ES 공개 문서마다 Mongo 를 다시
+    읽어: 문서가 있으면 `_track_to_doc`(is_public=false·categories 키 포함)로 덮어쓰고
+    (게시 경로가 비공개 곡을 색인하는 방식과 동일), 없으면(삭제된 곡) ES 문서 삭제
+    (_heal_es_orphans 와 동일). 반환 (fixed, errors).
+    """
+    fixed = errs = 0
+    try:
+        from bson import ObjectId as _ObjectId
+
+        es_pub = await _es_public_ids(es)
+        for doc_id in sorted(es_pub - set(public_ids)):
+            try:
+                doc = None
+                if _ObjectId.is_valid(doc_id):
+                    doc = await mongo_db.tracks.find_one({"_id": _ObjectId(doc_id)})
+                if doc and doc.get("is_public") is True:
+                    continue  # 그 사이 공개로 바뀜 — 다음 upsert 대상(건드리지 않음)
+                if doc:
+                    await es.index(index=ES_TRACKS_INDEX, id=doc_id, document=_track_to_doc(doc))
+                    action = "private"
+                else:
+                    await es.delete(index=ES_TRACKS_INDEX, id=doc_id)
+                    action = "deleted"
+                fixed += 1
+                logger.info("[search.es.heal] reverse drift fixed id=%s action=%s", doc_id[:8], action)
+            except Exception as e:
+                errs += 1
+                logger.warning("[search.es.heal] reverse drift fix failed id=%s: %s", doc_id[:8], e)
+        if fixed:
+            try:
+                await es.indices.refresh(index=ES_TRACKS_INDEX)
+            except Exception:
+                pass
+    except Exception as e:
+        errs += 1
+        logger.warning("[search.es.heal] reverse drift scan failed: %s", e)
+    return fixed, errs
 
 
 async def es_index_track(doc: dict) -> bool:
@@ -508,8 +638,13 @@ async def es_update_play_count(track_id: str, play_count: int) -> bool:
     return True
 
 
-async def es_search(query: str, k: int) -> tuple:
+async def es_search(
+    query: str, k: int, extra_terms: Optional[List[str]] = None, with_scores: bool = False
+) -> tuple:
     """BM25 + fuzzy search the ES `tracks` index → (ranked [track_id], top1_score).
+
+    v3.266 — with_scores=True 면 ([(track_id, score)], top1) 반환(크루 홍보 정확도 컷 등
+    호출부가 히트별 점수로 임계 필터를 걸 수 있게). 기본값 False = 기존 시그니처 그대로.
 
     multi_match over lyrics/title/prompt/tags/genre/mood using the nori analyzer
     with fuzziness AUTO, filtered to public tracks. v171: also returns the top-1
@@ -517,6 +652,10 @@ async def es_search(query: str, k: int) -> tuple:
     gate can tell a real lexical anchor from residual fuzzy noise. Best-effort:
     on any failure (ES down, index missing) logs and returns ([], 0.0). Raising
     is the caller's job to decide via empty-result degrade.
+
+    v3.231 S2 — extra_terms: 장르·느낌 별칭(힙합→Hip-hop 등). multi_match(관련도 본문)
+    쿼리 끝에만 덧붙이고, 가사·제목 구절 보너스(match_phrase)는 원 검색어 그대로 둔다
+    (별칭이 구절 사이에 끼어 인용 검색 보너스를 깨지 않도록). None/빈 목록 = 기존 동작.
     """
     q_len = len(query or "")
     es = get_es()
@@ -525,6 +664,10 @@ async def es_search(query: str, k: int) -> tuple:
         return [], 0.0
     if not query:
         return [], 0.0
+    mm_query = query
+    if extra_terms:
+        mm_query = query + " " + " ".join(t for t in extra_terms if t)
+        logger.info("[search.es] q_len=%d extra_terms=%d mm_len=%d", q_len, len(extra_terms), len(mm_query))
 
     body = {
         "size": k,
@@ -540,13 +683,14 @@ async def es_search(query: str, k: int) -> tuple:
                     "bool": {
                         "must": {
                             "multi_match": {
-                                "query": query,
+                                "query": mm_query,
                                 # Field boosts: artist strongest (v169 — exact artist-name
                                 # searches must top-rank their tracks), then title,
                                 # lyrics + concept keywords next so rare lyric keywords
                                 # (e.g. "어머니") and abstract concepts (e.g. "음식")
                                 # surface; prompt/tags/genre/mood baseline.
-                                "fields": ["artist^4", "title^3", "lyrics^2", "keywords^2", "prompt", "tags", "genre", "mood"],
+                                # v3.231 S1 — categories^2(느낌 분류: "로맨스" 등 — 명시 분류라 lyrics 급).
+                                "fields": ["artist^4", "title^3", "lyrics^2", "keywords^2", "categories^2", "prompt", "tags", "genre", "mood"],
                                 # ko_search = nori + filler-stop + mood-synonym (same analyzer
                                 # the fields are indexed with): strips 노래/때/들 fillers and
                                 # normalizes 설레이→설렘 so query form no longer has to glyph-match.
@@ -624,13 +768,58 @@ async def es_search(query: str, k: int) -> tuple:
 
     hits = resp.get("hits", {}).get("hits", [])
     ids: List[str] = []
+    scored: List[tuple] = []  # v3.266 — (track_id, score) 쌍(with_scores 용)
     for h in hits:
         tid = (h.get("_source") or {}).get("track_id") or h.get("_id")
         if tid:
             ids.append(str(tid))
+            scored.append((str(tid), float(h.get("_score") or 0.0)))
     top1 = float(hits[0].get("_score") or 0.0) if hits else 0.0
     logger.info("[search.es] q_len=%d hits=%d top1=%.2f", q_len, len(ids), top1)
+    if with_scores:
+        return scored, top1
     return ids, top1
+
+
+async def es_keyword_affinity(keyword: str, k: int) -> tuple:
+    """v3.267 — 크루 홍보 타겟팅 전용: 순수 multi_match 관련도 → ([(track_id, score)], top1).
+
+    es_search 는 검색 UX 용으로 구절 인용 보너스(match_phrase)·인기 보정(function_score)이
+    얹혀 제목 정확일치가 top1 을 크게 끌어올린다(실측 '고양이' 28.96) — 상대 컷 기준으로
+    쓰면 진짜 관련곡(5점대)이 전부 잘린다. 타겟팅은 보너스 없는 순수 BM25 분포
+    (실측 '고양이' 9.0→5.4 전부 관련곡)를 쓴다. 실패 시 ([], 0.0) — 호출부가 빈 타겟 처리.
+    """
+    es = get_es()
+    if es is None or not (keyword or "").strip():
+        return [], 0.0
+    body = {
+        "size": k,
+        "_source": ["track_id"],
+        "query": {"bool": {
+            "must": {"multi_match": {
+                "query": keyword,
+                "fields": ["artist^4", "title^3", "lyrics^2", "keywords^2", "categories^2",
+                           "prompt", "tags", "genre", "mood"],
+                "analyzer": KO_SEARCH_ANALYZER,
+                "fuzziness": "AUTO",
+            }},
+            "filter": {"term": {"is_public": True}},
+        }},
+    }
+    try:
+        resp = await es.search(index=ES_TRACKS_INDEX, body=body)
+    except Exception as e:
+        logger.error("[search.affinity] kw_len=%d failed: %s", len(keyword), e)
+        return [], 0.0
+    hits = resp.get("hits", {}).get("hits", [])
+    scored = []
+    for h in hits:
+        tid = (h.get("_source") or {}).get("track_id") or h.get("_id")
+        if tid:
+            scored.append((str(tid), float(h.get("_score") or 0.0)))
+    top1 = scored[0][1] if scored else 0.0
+    logger.info("[search.affinity] kw_len=%d hits=%d top1=%.2f", len(keyword), len(scored), top1)
+    return scored, top1
 
 
 async def es_anchor_hits(query: str) -> int:
@@ -656,7 +845,9 @@ async def es_anchor_hits(query: str) -> int:
                     "multi_match": {
                         "query": query,
                         "type": "phrase_prefix",
-                        "fields": ["lyrics.phrase", "title.phrase", "artist", "keywords"],
+                        # v3.231 S1 — genre·categories 도 앵커: 저장된 장르/느낌 단어("재즈",
+                        # "로맨스")와 접두어가 맞으면 실재하는 어휘 증거 → 아무말 게이트 해제.
+                        "fields": ["lyrics.phrase", "title.phrase", "artist", "keywords", "genre", "categories"],
                     }
                 },
                 "filter": {"term": {"is_public": True}},

@@ -1,4 +1,4 @@
-"""v192 — 인앱 알림 (팔로우/댓글/답글/좋아요/피드 업로드).
+"""v192 — 인앱 알림 (팔로우/댓글/답글/좋아요/피드 업로드, 관리자 스타 지급/차감).
 
 Mongo `notifications` 컬렉션:
   { user_id(수신자), type: follow|comment|reply|like|feed,
@@ -21,7 +21,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/notifications")
 
-VALID_TYPES = {"follow", "comment", "reply", "like", "feed"}
+# club_album(v3.305): 크루 앨범 참여곡 제출·수록 — target_type=club_album, target_id=club_id
+VALID_TYPES = {"follow", "comment", "reply", "like", "feed", "star", "club_promo", "club_album"}  # star: 관리자 스타 지급/차감(amount 필드 동반) · club_promo(v3.261): 크루 홍보(routes/clubs.py promote — target_type='club_promo', target_id=club_id)
 
 
 def _short(v) -> str:
@@ -29,7 +30,7 @@ def _short(v) -> str:
     return s[:8]
 
 
-async def push_notification(mongo, *, user_id, ntype, actor_id, actor_nickname, target_id=None, preview=None, target_type=None):
+async def push_notification(mongo, *, user_id, ntype, actor_id, actor_nickname, target_id=None, preview=None, target_type=None, extra=None):
     """단건 알림 발행 — 자기 자신에게는 보내지 않는다. 실패해도 예외를 올리지 않음.
 
     target_type(v3.177): 대상 종류('track' 등). None=피드(기존 하위호환) —
@@ -51,8 +52,21 @@ async def push_notification(mongo, *, user_id, ntype, actor_id, actor_nickname, 
             "preview": (preview or "")[:120] or None,
             "read": False,
             "created_at": datetime.utcnow(),
+            **(extra or {}),
         })
         logger.info("[notify] push ok type=%s to=%s actor=%s", ntype, _short(user_id), _short(actor_id))
+        # v3.298 [WebPush] 앱이 꺼져 있어도 받는 웹 푸시(구독자만·대상 종류만) — 비동기 발송, 실패 무영향
+        try:
+            from ..services import webpush as _wp
+            _payload = _wp.payload_for_notification(
+                ntype, actor_nickname, target_type=target_type, preview=preview,
+                amount=(extra or {}).get("amount"),
+            )
+            if _payload:
+                import asyncio as _aio_wp
+                _aio_wp.create_task(_wp.send_to_user(str(user_id), _payload))
+        except Exception:
+            logger.exception("[WebPush] schedule failed type=%s to=%s", ntype, _short(user_id))
     except Exception:
         logger.exception("[notify] push failed type=%s to=%s", ntype, _short(user_id))
 

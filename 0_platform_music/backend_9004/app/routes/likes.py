@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from ..auth import get_current_user
 from ..database.postgres import get_pg
 from ..database.mongodb import get_mongo
+from ..services import age_rating  # age1
 
 logger = logging.getLogger(__name__)
 
@@ -21,10 +22,14 @@ _TRACK_PROJECTION = {
     "title": 1,
     "uploader_id": 1,
     "uploader_nickname": 1,
+    "artist_name": 1,  # v3.229 N3 — 가수명(아티스트) 우선 표기
+    "character_id": 1,  # v3.229 N4 — 앱 재생 큐 개명 즉시 반영(playerStore character_id 매칭)
     "cover_image_url": 1,
     "duration_sec": 1,
     "is_public": 1,
     "report_blinded": 1,
+    "age_rating": 1,  # age1 — 배지·어린이 필터
+    "age_blocked": 1,
 }
 
 
@@ -53,13 +58,16 @@ def _serialize_track(doc: dict) -> dict:
         "id": str(doc["_id"]),
         "title": doc.get("title"),
         "artist_id": doc.get("uploader_id"),
-        "artist_name": doc.get("uploader_nickname", "AI"),
+        # v3.229 N3 — v236 규칙 통일: 곡의 가수명(아티스트) 우선, 없으면 기획사명(닉네임) 폴백
+        "artist_name": doc.get("artist_name") or doc.get("uploader_nickname") or "AI",
+        "character_id": str(doc["character_id"]) if doc.get("character_id") else None,  # v3.229 N4 (없으면 null)
         "cover_image": doc.get("cover_image_url"),
         "uploader_id": doc.get("uploader_id"),
         "uploader_nickname": doc.get("uploader_nickname"),
         "cover_image_url": doc.get("cover_image_url"),
         "duration_sec": doc.get("duration_sec"),
         "is_public": doc.get("is_public", False),
+        "age_rating": doc.get("age_rating"),  # age1 — null = 미분류
     }
 
 
@@ -104,6 +112,7 @@ async def list_likes(page: int = 1, limit: int = 20, current_user=Depends(get_cu
             {"_id": {"$in": track_ids}}, _TRACK_PROJECTION
         ).to_list(length=len(track_ids))
         docs_map = {str(d["_id"]): d for d in docs}
+        _age_level = await age_rating.viewer_max_rating(viewer_id)  # age1
 
         for r in rows:
             doc = docs_map.get(r["track_id"])
@@ -112,6 +121,9 @@ async def list_likes(page: int = 1, limit: int = 20, current_user=Depends(get_cu
             # v196 ① — 타인의 비공개·블라인드 곡은 목록에서 제외(마스킹 아님).
             # 본인 곡은 비공개여도 본인 좋아요 목록에서 계속 보인다.
             if _is_hidden_track(doc) and doc.get("uploader_id") != viewer_id:
+                hidden_skipped += 1
+                continue
+            if not age_rating.visible_to(doc, _age_level, viewer_id):  # age1 — 어린이 등급 초과
                 hidden_skipped += 1
                 continue
             t = _serialize_track(doc)
@@ -131,6 +143,56 @@ async def list_likes(page: int = 1, limit: int = 20, current_user=Depends(get_cu
             "total": total,
             "totalPages": math.ceil(total / limit) if limit else 0,
         },
+    }
+
+
+@router.get("/received")
+async def list_received_likes(
+    page: int = 1, limit: int = 30,
+    current_user=Depends(get_current_user), conn=Depends(get_pg),
+):
+    """v3.269 [피드백2-33] — 내 곡들이 받은 하트 목록(곡 소유자 시점, 최신순).
+
+    Mongo에서 내 곡 id·제목을 뽑고 PG likes를 users와 조인해 "누가 · 어떤 곡에 · 언제"를
+    돌려준다. 응답: {items:[{user:{id,nickname,profile_image}, track_id, track_title, at}], total}
+    """
+    from ..database.mongodb import get_mongo
+    limit = max(1, min(limit, 50))
+    offset = (max(1, page) - 1) * limit
+    mongo = get_mongo()
+    my_tracks = await mongo.tracks.find(
+        {"uploader_id": current_user["id"]}, {"title": 1},
+    ).to_list(length=1000)
+    if not my_tracks:
+        return {"items": [], "total": 0}
+    title_by_id = {str(t["_id"]): t.get("title") or "" for t in my_tracks}
+    ids = list(title_by_id.keys())
+    rows = await conn.fetch(
+        """
+        SELECT l.user_id, l.track_id, l.created_at, u.nickname, u.profile_image
+        FROM likes l JOIN users u ON l.user_id = u.id
+        WHERE l.track_id = ANY($1::varchar[])
+        ORDER BY l.created_at DESC
+        LIMIT $2 OFFSET $3
+        """,
+        ids, limit, offset,
+    )
+    total = await conn.fetchval(
+        "SELECT COUNT(*) FROM likes WHERE track_id = ANY($1::varchar[])", ids,
+    )
+    logger.info("[likes] received user=%s rows=%d total=%s", _short(current_user["id"]), len(rows), total)
+    return {
+        "items": [
+            {
+                "user": {"id": str(r["user_id"]), "nickname": r["nickname"],
+                         "profile_image": r["profile_image"]},
+                "track_id": r["track_id"],
+                "track_title": title_by_id.get(r["track_id"], ""),
+                "at": r["created_at"].isoformat() if r["created_at"] else None,
+            }
+            for r in rows
+        ],
+        "total": int(total or 0),
     }
 
 
@@ -175,6 +237,14 @@ async def like_track(track_id: str, current_user=Depends(get_current_user), conn
         {"$inc": {"like_count": 1}},
     )
 
+    # v3.251 인지도 — 하트 +20 RP (best-effort, 좋아요 응답 불변)
+    if track.get("character_id"):
+        try:
+            from ..services.recognition import RP_LIKE, award_rp
+            await award_rp(mongo, str(track["character_id"]), RP_LIKE, "like", actor=str(current_user["id"]), ref=track_id)
+        except Exception as e:
+            logger.warning("[Recog] like hook failed track=%s: %s", _short(track_id), e)
+
     # v111: 좋아요 포인트 적립 제거 (사용자 정책 — 적립은 play/generate/upload 만).
 
     logger.info(
@@ -203,5 +273,14 @@ async def unlike_track(track_id: str, current_user=Depends(get_current_user), co
             {"_id": ObjectId(track_id), "like_count": {"$gt": 0}},
             {"$inc": {"like_count": -1}},
         )
+
+        # v3.251 인지도 — 하트 취소 -20 RP (RP floor 0 — award_rp 클램프, 강등 허용. best-effort)
+        try:
+            from ..services.recognition import RP_LIKE, award_rp
+            _t = await mongo.tracks.find_one({"_id": ObjectId(track_id)}, {"character_id": 1})
+            if _t and _t.get("character_id"):
+                await award_rp(mongo, str(_t["character_id"]), -RP_LIKE, "unlike", actor=str(current_user["id"]), ref=track_id)
+        except Exception as e:
+            logger.warning("[Recog] unlike hook failed track=%s: %s", _short(track_id), e)
 
     return {"message": "좋아요가 취소되었습니다."}

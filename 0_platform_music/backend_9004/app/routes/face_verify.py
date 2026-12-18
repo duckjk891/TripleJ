@@ -11,6 +11,8 @@
   DELETE /               동의 철회 — 철회 이력 append + 얼굴 데이터 전체 파기
 
 게이트 순서(verify): flag → 본인인증(is_verified) → 동의(성인 본인/미성년 보호자) → 대조.
+v3.230 S3: 본인인증 게이트는 settings.identity_verify_required(기본 False) 일 때만 적용 — False 면
+통과 + `[face-verify] identity gate skipped` 로그. 동의·보호자 동의·대조 게이트는 그대로.
 로그 규칙: [face-verify], user·photo_sha 앞 8자만, 이미지 바이트·전체 해시 로그 금지.
 """
 
@@ -29,6 +31,7 @@ from ..config import settings
 from ..database.postgres import get_pg
 from ..models.user import age_years
 from ..services import face_verify_service as fv
+from ..services import kids_policy  # v3.232 F4 — 어린이 얼굴 인증 차단(킬 스위치 OFF 면 no-op)
 from ..services.guardian_notify import send_guardian_consent_notification
 
 logger = logging.getLogger(__name__)
@@ -96,6 +99,21 @@ async def _latest_guardian_face_row(conn, user_id):
     )
 
 
+def _identity_gate_blocks(user, user_id, route: str) -> bool:
+    """v3.230 S3 — 본인인증 게이트. True = 403 identity_verification_required 로 막아야 함.
+    settings.identity_verify_required=False(기본)면 미인증이어도 통과(로그만)."""
+    if user["is_verified"]:
+        return False
+    if not settings.identity_verify_required:
+        logger.info(
+            "[face-verify] identity gate skipped user=%s route=%s verified=False required=False",
+            str(user_id)[:8], route,
+        )
+        return False
+    logger.info("[face-verify] identity gate blocked user=%s route=%s", str(user_id)[:8], route)
+    return True
+
+
 def _disabled_response():
     return JSONResponse(
         status_code=503,
@@ -136,14 +154,22 @@ async def face_verify_status(current_user=Depends(get_current_user), conn=Depend
     registered = bool(
         await conn.fetchrow("SELECT 1 FROM face_biometrics WHERE user_id = $1", user_id)
     )
+    identity_required = bool(settings.identity_verify_required)
+    # v3.300 [FaceExempt] 면제 사용자 — 앱이 얼굴 인증 단계를 건너뛰도록 enabled=false 로 응답(서버 게이트도 통과)
+    exempt = await fv.is_face_verify_exempt(str(user_id))
     logger.info(
-        "[face-verify] status user=%s enabled=%s verified=%s minor=%s consent=%s registered=%s",
-        str(user_id)[:8], settings.face_verify_enabled, is_verified, minor, consent_ok, registered,
+        "[face-verify] status user=%s enabled=%s verified=%s identity_required=%s minor=%s consent=%s registered=%s",
+        str(user_id)[:8], settings.face_verify_enabled, is_verified, identity_required, minor, consent_ok, registered,
     )
+    if exempt:
+        logger.info("[FaceExempt] status exempt user=%s", str(user_id)[:8])
     return {
-        "enabled": settings.face_verify_enabled,
+        "enabled": bool(settings.face_verify_enabled) and not exempt,
+        "exempt": exempt,
         "mode": fv.get_mode(),
         "is_verified": is_verified,
+        # v3.230 S3 — False 면 앱은 본인인증 단계를 건너뛴다(is_verified 는 원값 유지).
+        "identity_required": identity_required,
         "minor": minor,
         "consent_needed": not consent_ok,
         "guardian_needed": minor and not consent_ok,
@@ -162,13 +188,17 @@ async def face_verify_consent(
     body: ConsentBody, current_user=Depends(get_current_user), conn=Depends(get_pg)
 ):
     """성인 본인 동의 기록 — 미성년은 보호자 동의 절차(guardian/request)로 안내."""
+    # v3.232 F4 — 어린이 얼굴 인증 차단(status·DELETE 는 허용). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "face_verify", conn)
+    if _kids_block is not None:
+        return _kids_block
     if not settings.face_verify_enabled:
         return _disabled_response()
     user_id = _uid(current_user)
     user = await _fetch_user(conn, user_id)
     if not user:
         return JSONResponse(status_code=404, content={"error": "사용자를 찾을 수 없습니다."})
-    if not user["is_verified"]:
+    if _identity_gate_blocks(user, user_id, "consent"):
         return JSONResponse(
             status_code=403,
             content={"error": "identity_verification_required", "message": "본인인증 완료 후 이용할 수 있습니다."},
@@ -197,13 +227,17 @@ async def face_guardian_request(
     보호자 정보 미입력 시 기존 guardian_consents(가입 동의) 최근 기록에서 재사용.
     발송 메시지에 "1회 동의=계속 이용" 안내 포함.
     """
+    # v3.232 F4 — 어린이 얼굴 인증 차단(status·DELETE 는 허용). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "face_verify", conn)
+    if _kids_block is not None:
+        return _kids_block
     if not settings.face_verify_enabled:
         return _disabled_response()
     user_id = _uid(current_user)
     user = await _fetch_user(conn, user_id)
     if not user:
         return JSONResponse(status_code=404, content={"error": "사용자를 찾을 수 없습니다."})
-    if not user["is_verified"]:
+    if _identity_gate_blocks(user, user_id, "guardian_request"):
         return JSONResponse(
             status_code=403,
             content={"error": "identity_verification_required", "message": "본인인증 완료 후 이용할 수 있습니다."},
@@ -282,13 +316,17 @@ async def face_verify(
       {verified, method:'live'} / mismatch → {verified:false, reason:'live_mismatch'} 이용불가.
     촬영 원본은 처리 후 즉시 폐기(디스크 저장 금지 — 암호화 저장분 제외).
     """
+    # v3.232 F4 — 어린이 얼굴 인증 차단(status·DELETE 는 허용). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "face_verify", conn)
+    if _kids_block is not None:
+        return _kids_block
     if not settings.face_verify_enabled:
         return _disabled_response()
     user_id = _uid(current_user)
     user = await _fetch_user(conn, user_id)
     if not user:
         return JSONResponse(status_code=404, content={"error": "사용자를 찾을 수 없습니다."})
-    if not user["is_verified"]:
+    if _identity_gate_blocks(user, user_id, "verify"):
         return JSONResponse(
             status_code=403,
             content={"error": "identity_verification_required", "message": "본인인증 완료 후 이용할 수 있습니다."},
@@ -438,6 +476,10 @@ async def face_verify(
 @router.post("/session")
 async def face_liveness_session(current_user=Depends(get_current_user)):
     """Face Liveness 세션 생성 — aws 모드: 도쿄 리전 실호출, mock: mock 세션 id."""
+    # v3.232 F4 — 어린이 얼굴 인증 차단(status·DELETE 는 허용). OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "face_verify")
+    if _kids_block is not None:
+        return _kids_block
     if not settings.face_verify_enabled:
         return _disabled_response()
     session = await create_session_safe()

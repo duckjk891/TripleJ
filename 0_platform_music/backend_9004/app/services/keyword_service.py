@@ -25,6 +25,7 @@ from typing import List, Optional, Tuple
 from openai import AsyncOpenAI
 
 from ..config import settings
+from .ai_providers import make_openai_client
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +212,7 @@ async def generate_search_keywords(doc: dict, track_id: Optional[str] = None) ->
     model = settings.keyword_model
     logger.info("[keywords] track_id=%s input_len=%d model=%s requesting", tid, len(user_message), model)
 
-    client = AsyncOpenAI(api_key=settings.openai_api_key)
+    client = make_openai_client()
     try:
         resp = await client.chat.completions.create(
             model=model,

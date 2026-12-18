@@ -34,6 +34,7 @@ POINT_COSTS = {
     "hire_director": 10,  # v193 AIDOL — 디렉터 영입 (points.py /spend)
     "extra_slot": 15,     # v193 AIDOL — 추가 아티스트 슬롯 개방 (points.py /spend)
     "voice_clone": 5,     # B-9 — 보이스 클로닝 (voice_clone.py /create, failed 전이 시 환불)
+    "instrumental": 5,    # v3.210 ③ — AI 곡 (Inst.) 버전 생성 (tracks.py, 실패·타임아웃 시 환불)
 }
 
 _indexes_ready = False

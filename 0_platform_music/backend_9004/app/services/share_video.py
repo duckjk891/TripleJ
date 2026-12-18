@@ -16,12 +16,35 @@ v152 [scroll]: burn-in 가사를 브라우저 가사 뷰(v150) 처럼 스크롤 
 중앙에 확대·강조되고 이웃 줄은 흐리게, 전체 스택이 위로 glide (ASS \\an5 + \\move,
 ffmpeg/libass 전용, 신규 의존성 없음). 시각 출력 변경 → 캐시 v3→v4 승격.
 스크롤 빌더 실패 시 기존 단일 줄(_build_ass) 로 폴백. 자막 프레임레이트 10→20fps.
+
+v3.214 (캐시 v6→v7 승격 — ④⑦⑧ 가시 출력 일괄 변경):
+- ⑦ 자막 위치: _SUBPOS_MARGIN_V/_SUBPOS_SCROLL_CY 하드코딩 표 → _subpos_positions(fmt,
+  layout) 기하 유도 함수. full 레이아웃은 기존 수치 그대로(회귀 0), center 는 "커버
+  하단 ~ 워터마크 상단" 밴드 안 3단(wide 커버 0.5H→0.42H 상향, kakao 단일 클램프).
+- ④ 가사 없는 곡(연주곡, Inst 파생 제외 — 라우트 판별)은 자막 대신 제목 drawtext —
+  폭 초과 시에만 140px/s 우→좌 마퀴, 아니면 중앙 정적 (frame_rate 20).
+- ⑧ 워터마크: 록업 PNG 1장 → PIL 런타임 스트립(좌 'AI 생성' 라운드 칩 + 우 MAIDOL
+  록업(AI=#A855F7), 동일 fontsize·수직 중앙 정렬) overlay 합성.
+
+v3.215 (인코딩 성능 — 캐시 v7→v8 승격):
+- 정적 요소(커버 scale/crop, center 블러/어둠막/단색 배경+마스킹 커버 오버레이,
+  wide 블러 배경+센터 커버, 워터마크 스트립)를 PIL 로 **배경 프레임 1장** 사전 합성
+  (_compose_static_background). ffmpeg filter_complex 에는 동적 필터(ASS 자막,
+  제목 마퀴 drawtext)만 남긴다 — -loop 입력 3개×overlay 2회가 매 프레임 재디코드
+  되던 병목 제거 (EC2 실측: 순수 x264 60s=24.5s vs -loop+scale 47.5s).
+- 유일한 -loop 1 이미지 입력에 -framerate 를 출력 -r 과 일치(자막/마퀴 20, 없으면 2)
+  — 25fps 기본 디코드 낭비 제거.
+- 기하 불변: 커버 위치·워터마크 y·밴드/subpos 좌표계는 기존 filter_complex 결과와
+  동일(치환 대응표는 _compose_static_background docstring). 렌더 경로 변경이므로
+  캐시 v8 승격 — 구 v7 은 자연 만료(삭제 금지), 보관함·프록시 하위호환.
 """
 
 import logging
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -31,27 +54,57 @@ from ..config import settings
 from ..database.minio import get_minio
 from .mv_generator import _get_ffmpeg_path
 from .watermark import video_metadata_args
+from . import share_video_v9 as V9  # v3.396 SNS 9:16 새 디자인
+SNS_CACHE_VER = "v10"           # v3.405 sns 현재 캐시 버전
+SNS_LEGACY_VERS = ("v9", "v8")  # 예전 링크 폴백·재제작 무료 판정 순서
 
 logger = logging.getLogger(__name__)
 
-SHARE_VIDEO_TIMEOUT = 300  # seconds
+SHARE_VIDEO_TIMEOUT = 600  # seconds — v3.215: t3.large에서 fps20 장곡 인코딩이 동시 작업과 겹치면 300s를 넘김(실사고 2건). 여유 상향.
+
+
+def _nice_cmd(cmd: list) -> list:
+    """v3.258 [perf]: ffmpeg 인코딩 커맨드를 nice -n 10 으로 강등 (2026-09-28 성능 진단).
+
+    t3.large 2vCPU 에서 share_video 의 ffmpeg 인코딩(실측 CPU 24~134s)이 단일
+    uvicorn 워커와 코어를 경합해 API 지연을 만들던 것을, 스케줄러 우선순위만
+    낮춰 완화한다. 리눅스(프로덕션 컨테이너)에서만 ["nice","-n","10"] 을
+    prepend — nice 는 exec 로 ffmpeg 를 **대체**하므로 프로세스는 1개 그대로:
+    subprocess.run 의 timeout(TimeoutExpired kill)·returncode·stderr 처리 경로가
+    바이트 단위로 기존과 동일하다. nice 부재·비리눅스(맥 개발기)면 원본 그대로.
+    ffprobe(_probe_audio_duration)는 경량 프로브라 대상에서 제외.
+    madmom 박자분석 경로는 v3.244 로 OFF — 본 패치 무접촉.
+    """
+    if sys.platform.startswith("linux") and shutil.which("nice"):
+        return ["nice", "-n", "10", *cmd]
+    return list(cmd)
 
 # 번들 폰트 디렉토리 (app/assets/fonts — NanumGothic-Regular.ttf, OFL 라이선스)
 FONTS_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "fonts"
 )
 
-# v3.182: 가시 워터마크 = 로고 록업 PNG(보라 사각 심볼 + MAIDOL + AI 생성) 오버레이
+# v3.182: 가시 워터마크 = 로고 록업 PNG — v3.214 부터 미사용 (PIL 런타임 스트립으로 대체,
+# _make_watermark_strip 참조). 상수는 롤백 참조용으로만 유지.
 WATERMARK_LOGO = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "watermark_logo.png"
 )
-# v3.185(대표): 워터마크 = 플레이어 UI 'AI 생성' 뱃지와 동일(검은 라운드 칩+흰 텍스트).
-#   크기·여백도 UI 비율(뱃지높이≈커버폭의 3.7%, 여백≈2%)로 — 항상 우측 최하단.
-_WATERMARK_LOGO_SPEC = {
-    "sns": {"h": 40, "x": "W-w-20", "y": "H-h-20"},
-    "wide": {"h": 40, "x": "W-w-20", "y": "H-h-20"},
-    "kakao": {"h": 40, "x": "W-w-20", "y": "H-h-56"},
+# v3.214 ⑧: 워터마크 스트립(폭 W 전체, 투명 배경) overlay y 좌표 — x 는 항상 0.
+#   kakao 만 카톡 프로필 UI 하단 가림 대비 y=H-h-56 (기존 록업 관행 유지).
+_WATERMARK_STRIP_Y = {
+    "sns": "H-h-20",
+    "wide": "H-h-20",
+    "kakao": "H-h-56",
 }
+# v3.215: 위 ffmpeg overlay y 식("H-h-<margin>")의 PIL 치환용 하단 마진 —
+#   y = height - strip_h - margin (수치 동일: sns/wide 20, kakao 56).
+#   _WATERMARK_STRIP_Y 는 치환 대응·롤백 참조용으로 유지.
+_WATERMARK_STRIP_MARGIN = {"sns": 20, "wide": 20, "kakao": 56}
+# v3.214 ⑧: 'AI 생성' 칩·MAIDOL 록업 텍스트 크기 — ≈ round(0.56 × 포맷 자막 fontsize)
+# (sns 64→36 / wide 56→32 / kakao 60→34). "자막보다 작고, 구 록업(h40 내 ~20px)보다 큼".
+_BADGE_FONTSIZE = {"sns": 36, "wide": 32, "kakao": 34}
+# 앱 colors.accent.primary #A855F7 (상단바 로고 'AI' 색 — App.tsx LogoTitle 재현)
+_BADGE_PURPLE = (168, 85, 247, 255)
 
 # `[Verse]`, `[Chorus]` 등 전체가 대괄호인 섹션 태그 줄 — 가사 아님, 자막 스킵
 _SECTION_TAG_RE = re.compile(r"^\[.*\]$")
@@ -85,6 +138,160 @@ FORMATS = {
 }
 
 
+# v3.281 [52]: 15초 클립 시작점 사용자 지정(clip_start) — kakao 포맷 전용.
+#   - 미지정(None) = 기존 자동(첫 가사−0.5s) — object name·과금 ref·video_url 비트 동일(기존 캐시 재사용).
+#   - 지정 = 0.1s 양자화 후 [0, duration−15] 클램프, object name 에 `_t{0.1초 단위 정수}` 접미
+#     (예: 51.5s → `_t515`) — 같은 곡 다른 구간이 같은 캐시를 쓰지 않게. 보관함 정규식
+#     `[A-Za-z0-9_\-]*`·format 판별(`_kakao` 포함 여부) 모두 호환.
+CLIP_START_QUANT = 0.1
+# 첫 [Chorus] 태그 줄(Suno 타임스탬프 — 태그 start ≈ 후렴 첫 줄 start, 실측 2026-10-06 4곡)
+_CHORUS_TAG_RE = re.compile(r"^\[\s*(chorus|후렴)", re.IGNORECASE)
+
+
+def clamp_clip_start(value, duration: float | None = None, clip_len: float = KAKAO_CLIP_SECONDS):
+    """v3.281: clip_start 정규화 — None/비수치/NaN·inf 는 None(=자동), 음수 0,
+    duration(>0) 이 있으면 상한 max(0, duration−clip_len), 0.1s 양자화. 순수 함수."""
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if v != v or v in (float("inf"), float("-inf")):
+        return None
+    v = max(0.0, v)
+    try:
+        d = float(duration) if duration is not None else 0.0
+    except (TypeError, ValueError):
+        d = 0.0
+    if d > 0:
+        v = min(v, max(0.0, d - clip_len))
+    return round(round(v / CLIP_START_QUANT) * CLIP_START_QUANT, 1)
+
+
+# v3.282 [59][52] 구간 자르기(트리머) — 시작·끝 자유 조정, 전 포맷.
+#   - 최소 5초, kakao 최대 15초(KAKAO_CLIP_SECONDS — v129 제품 상수. 카톡 측 정책 인용 근거는 코드에 없음).
+#   - 구간 미지정(None) = 기존 동작·키 바이트 동일. sns/wide 의 [0, 곡 끝] = 곡 전체 = 미지정으로 접는다.
+#   - 키 접미: `_t{start_ds}-{end_ds}`(0.1초 단위 정수). 단 kakao 정확히 15초 구간은 v3.281 키
+#     `_t{start_ds}` 를 유지(이미 만든 v3.281 캐시 재사용 — 하위호환).
+CLIP_MIN_SECONDS = 5.0
+
+
+def _finite(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return f
+
+
+def _q(v: float) -> float:
+    return round(round(v / CLIP_START_QUANT) * CLIP_START_QUANT, 1)
+
+
+def normalize_clip(fmt: str, clip_start=None, clip_end=None, duration=None):
+    """v3.282: (clip_start, clip_end) 정규화 → (start, end) 또는 None(=구간 미지정·기존 동작). 순수 함수.
+
+    - 둘 다 없음/비수치 → None.
+    - end 없음: kakao 만 v3.281 하위호환(start 를 v3.281 규칙으로 클램프 후 end=start+15), 그 외 None.
+    - start 없음 → 0.
+    - 0.1s 양자화 → 0≤start, end≤duration(있으면), start≤duration−5.
+    - end−start<5 → end=start+5(곡 끝 넘으면 끝에 붙여 start 당김). kakao end−start>15 → end=start+15.
+    - sns/wide 에서 start=0·end≥곡 끝 → None(곡 전체 = 기존 키·캐시 재사용).
+    duration 없이 호출해도(파일 프록시) 이미 정규화된 값은 그대로 나온다(멱등).
+    """
+    s, e = _finite(clip_start), _finite(clip_end)
+    if s is None and e is None:
+        return None
+    d = _finite(duration)
+    d = d if d and d > 0 else None
+    if e is None:
+        if fmt != "kakao":
+            return None
+        s = clamp_clip_start(s, d)  # v3.281 규칙 그대로(상한 duration−15)
+        e = s + KAKAO_CLIP_SECONDS
+        if d is not None:
+            e = min(e, d)
+    if s is None:
+        s = 0.0
+    s, e = _q(max(0.0, s)), _q(e)
+    if d is not None:
+        e = min(e, _q(d))
+        s = min(s, _q(max(0.0, d - CLIP_MIN_SECONDS)))
+    if e - s < CLIP_MIN_SECONDS:
+        e = _q(s + CLIP_MIN_SECONDS)
+        if d is not None and e > _q(d):
+            e = _q(d)
+            s = _q(max(0.0, e - CLIP_MIN_SECONDS))
+    if fmt == "kakao" and e - s > KAKAO_CLIP_SECONDS:
+        e = _q(s + KAKAO_CLIP_SECONDS)
+    if fmt != "kakao" and d is not None and s <= 0.0 and e >= _q(d) - 0.05:
+        return None
+    return (s, e)
+
+
+def _clip_tag(fmt: str, clip) -> str:
+    """v3.282: object name 접미 — None 이면 ""(기존 키 불변). kakao 정확히 15초는 v3.281 `_t{s}`."""
+    if not clip:
+        return ""
+    s_ds = int(round(clip[0] / CLIP_START_QUANT))
+    e_ds = int(round(clip[1] / CLIP_START_QUANT))
+    if fmt == "kakao" and e_ds - s_ds == int(round(KAKAO_CLIP_SECONDS / CLIP_START_QUANT)):
+        return f"_t{s_ds}"
+    return f"_t{s_ds}-{e_ds}"
+
+
+def auto_clip_start(segments: list) -> float:
+    """v129 기존 자동 시작점 — 첫 가사 세그먼트 start−0.5s(음수 0, 세그먼트 없으면 0)."""
+    if segments:
+        return max(0.0, segments[0]["start"] - 0.5)
+    return 0.0
+
+
+def clip_segments(segments: list, t0: float, clip_len: float, include_partial: bool = False) -> list:
+    """v3.281: 클립 [t0, t0+clip_len) 기준 세그먼트 재기준(순수 함수 — v129 인라인 로직 추출).
+
+    include_partial=False(자동 경로): 기존과 바이트 동일 — start−t0 이 [0, clip_len) 인 줄만.
+    include_partial=True(사용자 지정 clip_start): t0 이전에 시작해 t0 이후 0.3s 넘게 남은
+    줄(진행 중 줄)은 start=0 으로 잘라 포함 — 구간 시작부터 부르던 가사가 빈 화면이 되지 않게.
+    t0 이전에 끝난 줄은 제외."""
+    out = []
+    for seg in segments:
+        start = seg["start"] - t0
+        end = min(seg["end"] - t0, clip_len)
+        if include_partial and start < 0 and end > 0.3:
+            start = 0.0
+        if 0 <= start < clip_len and end > start:
+            out.append({"text": seg["text"], "start": start, "end": end})
+    return out
+
+
+def first_chorus_start(raw: list):
+    """v3.281: generation 원본 타임스탬프에서 첫 [Chorus]/[후렴] 태그 줄 start(초) — 없으면 None.
+    정렬 붕괴 타임라인(_is_collapsed_timeline)이면 신뢰 불가 → None. 순수 함수."""
+    if not isinstance(raw, list):
+        return None
+    raw, _st = _repair_timeline(raw)
+    if _st == "collapsed":
+        return None
+    best = None
+    for seg in raw:
+        if not isinstance(seg, dict):
+            continue
+        text = str(seg.get("text") or "").strip()
+        if not _CHORUS_TAG_RE.match(text):
+            continue
+        try:
+            st = float(seg.get("start"))
+        except (TypeError, ValueError):
+            continue
+        if st >= 0 and (best is None or st < best):
+            best = st
+    return best
+
+
 # v137 가시 워터마크 배치 (FORMATS 값 불변 — 워터마크 스펙은 별도 유지):
 # - sns: 우하단(자막 MarginV 380 권역 밖 — 하단 40px)
 # - wide: 우하단(자막 MarginV 80 → 워터마크 상단이 자막 하한(1000px)보다 아래인 y=h-th-20)
@@ -106,7 +313,7 @@ STYLE_LAYOUTS = {"full", "center"}
 STYLE_SHAPES = {"square", "circle"}
 STYLE_LYRICS = {"scroll", "line"}
 # v3.181(대표): 추가 스타일 축 — 폰트/글자색/배경 블러
-STYLE_FONTS = {"basic", "round", "serif", "dohyeon", "jua"}
+STYLE_FONTS = {"basic", "round", "serif", "dohyeon", "jua", "mv"}  # v3.393 mv = MV 자막(에스코어 드림)
 # v3.182: 글자색 = 키워드 4종 또는 hex6 (컬러 팔레트 — FE가 'FFD700' 형태로 전송)
 STYLE_FONTCOLORS = {"white", "yellow", "pink", "sky"}
 _HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
@@ -114,28 +321,119 @@ _HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
 STYLE_BGS = {"clean", "blur", "color"}
 STYLE_BGBLURS = {"light", "mid", "strong"}
 _BGBLUR_RADIUS = {"light": 10, "mid": 24, "strong": 44}
-STYLE_BGALPHAS = {"25", "45", "70"}
+STYLE_BGALPHAS = {"25", "45", "70", "100"}  # v3.209: 100 = drawbox 완전 불투명(단색 배경 — 커버 완전 차폐)
+# v3.209: 자막 테두리 on/off — "1"(기본, 테두리 두께 3)/"0"(테두리 없음)
+STYLE_FONTOUTLINES = {"0", "1"}
 # v3.183(대표): 자막 위치 — near(중앙 이미지 가까이)/mid/low(기존 하단). 라우트 'auto' 기본:
 #   center 레이아웃이면 near(이미지 바로 아래 — 기존이 너무 아래라는 지적), full이면 low(현행 유지).
 STYLE_SUBPOS = {"near", "mid", "low"}
-# line 모드 margin_v (sns/wide=하단 기준, kakao=상단 기준 — alignment 유지)
-_SUBPOS_MARGIN_V = {
-    "sns": {"near": 760, "mid": 560, "low": 380},
-    "wide": {"near": 150, "mid": 110, "low": 80},
-    "kakao": {"near": 1180, "mid": 900, "low": 600},  # near=중앙 이미지(하단≈1116) 겹침 해소
+# v3.214 ⑦: 자막 위치(subpos) 좌표 — 하드코딩 단일 표(_SUBPOS_MARGIN_V/_SUBPOS_SCROLL_CY)
+# 를 레이아웃별 기하 유도 함수 _subpos_positions() 로 대체.
+#
+# full 레이아웃: 이미지가 전면 배경이라 겹침이 정상 — 기존 표 수치 그대로 (회귀 0).
+# center 레이아웃: "커버 하단(ib)+pad20 ~ 워터마크 상단(wt)−pad20" 밴드 안 3단.
+#   커버 기하(코드 동일 수식): size=min(W,H)×(0.68 | wide 0.60) 짝수보정,
+#   수직 중심 = 0.32H (wide 는 v3.214 에서 0.5H→0.42H 상향 — 자막 밴드 확보).
+#   ┌ fmt   ┬ 커버 점유   ┬ 밴드        ┬ scroll(window,rh) ┐
+#   │ sns   │  247– 981   │ 1001–1840   │ ±2, 110           │
+#   │ wide  │  130– 778   │  798–1000   │ ±1,  70           │
+#   │ kakao │  382–1116   │ 1136–1384*  │ ±1,  90           │
+#   └ *kakao 는 카톡 프로필 UI 가림(y>1404) 제약으로 밴드 248px — 3단 미분화,
+#     near/mid/low 동일 클램프 (기존 kakao line 역전(low가 mid보다 위) 구조 소멸).
+_SUBPOS_POSITIONS = {
+    "full": {
+        # 기존 _SUBPOS_MARGIN_V/_SUBPOS_SCROLL_CY 수치 그대로 (바이트 일치 — 회귀 0).
+        # v3.396 [SnsV9]: sns 는 숏폼 앱 UI 가림(하단 20%·오른쪽 버튼 줄) 밖으로 상향 — 캐시 v9 로 분리
+        #   (구 v8 수치: margin_v 760/560/380, scroll_cy 1150/1265/1380)
+        "sns": {
+            "margin_v": {"near": 820, "mid": 640, "low": 480},
+            "scroll_cy": {"near": 960, "mid": 1080, "low": 1200},
+            "scroll_rh": 110, "scroll_window": 2,
+        },
+        "wide": {
+            "margin_v": {"near": 150, "mid": 110, "low": 80},
+            "scroll_cy": {"near": 650, "mid": 685, "low": 720},
+            "scroll_rh": 90, "scroll_window": 2,
+        },
+        "kakao": {  # near=중앙 이미지(하단≈1116) 겹침 해소 (구 주석 유지)
+            "margin_v": {"near": 1180, "mid": 900, "low": 600},
+            "scroll_cy": {"near": 1180, "mid": 1000, "low": 820},
+            "scroll_rh": 105, "scroll_window": 2,
+        },
+    },
+    "center": {
+        # scroll_cy: near=밴드 상단 진입, low=밴드 하단, mid=중간.
+        # margin_v(line): sns/wide alignment=2(하단 기준), kakao alignment=8(상단 기준).
+        # v3.396 [SnsV9]: 하단 UI 가림 회피로 밴드 1001–1440 안에 압축 (구 v8: 830/470/110, 1221/1421/1620)
+        "sns": {  # v3.405: 흐르는 가사는 '가운데'(mid) 고정 — 위·아래 2줄씩 함께 보여, 맨 윗줄(cy−2rh)은
+                  #   커버 아래 끝(1021) 밑, 맨 아랫줄(cy+2rh)은 'Made with AI'(y 1470~) 위에 오게
+                  #   mid 1240·줄 간격 96(맨 윗줄 1048·맨 아랫줄 1432)
+            "margin_v": {"near": 640, "mid": 560, "low": 480},
+            "scroll_cy": {"near": 1170, "mid": 1240, "low": 1230},
+            "scroll_rh": 96, "scroll_window": 2,
+        },
+        "wide": {  # 1920×1080, 커버 0.42H 상향 → 밴드 798–1000 (협소 — window ±1)
+            "margin_v": {"near": 220, "mid": 150, "low": 80},  # near 230→220: 자막 상단이 밴드(798~) 안에 완전 안착(tester S-1④)
+            "scroll_cy": {"near": 872, "mid": 906, "low": 940},
+            "scroll_rh": 70, "scroll_window": 1,
+        },
+        "kakao": { # 1080×2340, 밴드 1136–1384 — 3단 단일 클램프 (미분화 문서화)
+            "margin_v": {"near": 1136, "mid": 1136, "low": 1136},
+            "scroll_cy": {"near": 1250, "mid": 1250, "low": 1250},
+            "scroll_rh": 90, "scroll_window": 1,
+        },
+    },
 }
-# scroll 모드 중앙 y
-_SUBPOS_SCROLL_CY = {
-    "sns": {"near": 1150, "mid": 1265, "low": 1380},
-    "wide": {"near": 650, "mid": 685, "low": 720},
-    "kakao": {"near": 1180, "mid": 1000, "low": 820},
-}
-_DEFAULT_STYLE_TUPLE = ("full", "square", "scroll", "basic", "white", "blur", "mid", "", "45", "0", "0", "low")
+
+
+def _subpos_positions(fmt: str, layout: str = "full") -> dict:
+    """v3.214 ⑦: 포맷·레이아웃별 subpos 3단 좌표 (기하 유도 — 상단 표 참조).
+
+    반환: {"margin_v": {near,mid,low}, "scroll_cy": {near,mid,low},
+           "scroll_rh": int, "scroll_window": int}
+    full 은 기존 하드코딩 표와 동일 수치 (캐시·회귀 무영향), center 는 커버·워터마크
+    기하에서 유도한 밴드 좌표. 미지원 fmt/layout 은 full/sns 로 폴백.
+    """
+    by_fmt = _SUBPOS_POSITIONS.get(layout, _SUBPOS_POSITIONS["full"])
+    return by_fmt.get(fmt, by_fmt["sns"])
+# v3.209: 14원소 확장 — 말미 2축(fontoutline="1", outlinecolor="") 이 기본이면
+# _style_suffix 에서 절단되어 기존 12원소 조합의 object name 이 비트 동일하게 보존됨.
+_DEFAULT_STYLE_TUPLE = ("full", "square", "scroll", "basic", "white", "blur", "mid", "", "45", "0", "0", "low", "1", "")
 
 # ASS Fontname 은 폰트 파일의 family 명과 일치해야 함 (assets/fonts 번들, OFL)
 _FONT_NAME = {
     "basic": "NanumGothic", "round": "Gowun Dodum", "serif": "NanumMyeongjo",
     "dohyeon": "Do Hyeon", "jua": "Jua",
+    # v3.393: MV 자막 디자인(대머리 김부장 MV, v3.371) — 에스코어 드림 5 Medium 원본 OTF(수정 금지 라이선스, SCDream_LICENSE.png 동봉)
+    "mv": "S-Core Dream 5 Medium",
+}
+# v3.214 ④: drawtext(fontfile=)·PIL 용 실제 ttf 파일명 (assets/fonts 번들 실측)
+_FONT_FILE = {
+    "basic": "NanumGothic-Regular.ttf", "round": "GowunDodum-Regular.ttf",
+    "serif": "NanumMyeongjo-Regular.ttf", "dohyeon": "DoHyeon-Regular.ttf",
+    "jua": "Jua-Regular.ttf",
+    "mv": "SCDream5.otf",
+}
+
+# v3.393 [MVSub]: MV 자막 디자인 수치(앱 PlayerScreen MV 자막과 동일 — v3.371) — 비율 기준이라 포맷 무관.
+#   자간 −0.069em · 기울임(합성 italic — 앱 skewX −11.9°에 해당, ASS \fax 미지원 libass 대응은 v3.371 실측) ·
+#   그림자 영상 높이의 0.19%. 글자 크기·위치·색·테두리는 영상 디렉터 기존 선택을 그대로 따른다.
+MV_SUB_SPACING_EM = -0.069
+MV_SUB_SHADOW_RATIO = 0.0019
+
+
+def mv_sub_params(font: str, fontsize: int, height: int) -> dict:
+    """font=='mv' 이면 {italic:1, spacing, shadow}, 아니면 {} (순수)."""
+    if font != "mv":
+        return {}
+    return {
+        "italic": 1,
+        "spacing": round(MV_SUB_SPACING_EM * fontsize, 1),
+        "shadow": max(1, round(MV_SUB_SHADOW_RATIO * height)),
+    }
+# v3.214 ④: drawtext fontcolor 용 hex (키워드 → RRGGBB, _FONT_COLOUR 의 역-BGR 원색)
+_FONT_HEX = {
+    "white": "FFFFFF", "yellow": "FFD700", "pink": "FF6FA5", "sky": "7FD7FF",
 }
 # ASS PrimaryColour — &H00BBGGRR (알파 00 = 불투명)
 _FONT_COLOUR = {
@@ -160,14 +458,40 @@ def valid_fontcolor(fontcolor: str) -> bool:
     return fontcolor in STYLE_FONTCOLORS or bool(_HEX6_RE.match(fontcolor or ""))
 
 
-def _style_tuple(layout, shape, lyrics, font, fontcolor, bg, bgblur, bgcolor, bgalpha, fontbold, fontitalic, subpos="low"):
-    return (layout, shape, lyrics, font, fontcolor, bg, bgblur, bgcolor or "", bgalpha, fontbold, fontitalic, subpos)
+def _drawtext_hex(fontcolor: str) -> str:
+    """v3.214 ④: 키워드 또는 hex6 → drawtext fontcolor 용 RRGGBB (기본 흰색)."""
+    if fontcolor in _FONT_HEX:
+        return _FONT_HEX[fontcolor]
+    if _HEX6_RE.match(fontcolor or ""):
+        return fontcolor.upper()
+    return "FFFFFF"
+
+
+# v3.214 ④ 참고: 제목 특수문자(`:`,`'`,`%`,`\\`,`,` …) 는 text= 인라인 이스케이프가
+# 아니라 **textfile= + expansion=none** 으로 처리한다 — 필터그래프/옵션/텍스트확장
+# 3단 파서의 이스케이프 계층이 ffmpeg 버전별로 미묘해(프로덕션 컨테이너 실측:
+# text= 다층 이스케이프는 % 잔류 등 불안정), 파일 경유가 결정적으로 안전.
+# expansion=none 은 %{…} 확장 자체를 차단해 제목 내 % 가 무해해진다.
+
+
+def _style_tuple(layout, shape, lyrics, font, fontcolor, bg, bgblur, bgcolor, bgalpha, fontbold, fontitalic, subpos="low",
+                 fontoutline="1", outlinecolor=""):
+    # v3.209: 말미 2축 추가(fontoutline, outlinecolor) — 기본값이면 _style_suffix 에서 절단
+    return (layout, shape, lyrics, font, fontcolor, bg, bgblur, bgcolor or "", bgalpha, fontbold, fontitalic, subpos,
+            fontoutline, outlinecolor or "")
 
 
 def _style_suffix(*style) -> str:
-    """v3.182: 캐시 v6 — 전축 기본이면 빈 suffix, 아니면 스타일 튜플 md5 8자리."""
+    """v3.182: 캐시 스타일 suffix — 전축 기본이면 빈 suffix, 아니면 스타일 튜플 md5 8자리.
+
+    v3.209: 말미 신규 축(fontoutline="1", outlinecolor="")이 기본값이면 절단 후 md5 —
+    기존 전 조합(기본·비기본)의 object name·과금 ref·video_url 이 배포 전후 비트 동일.
+    """
     import hashlib
-    if tuple(style) == _DEFAULT_STYLE_TUPLE:
+    style = tuple(style)
+    if style[12:14] == ("1", ""):
+        style = style[:12]
+    if style == _DEFAULT_STYLE_TUPLE[:len(style)]:
         return ""
     return "_" + hashlib.md5("|".join(style).encode()).hexdigest()[:8]
 
@@ -178,11 +502,95 @@ def share_object_name(
     font: str = "basic", fontcolor: str = "white", bg: str = "blur",
     bgblur: str = "mid", bgcolor: str = "", bgalpha: str = "45",
     fontbold: str = "0", fontitalic: str = "0", subpos: str = "low",
+    fontoutline: str = "1", outlinecolor: str = "",
+    clip_start=None, clip_end=None, cards: str = "1", legacy: bool = False, ver: str = "",
 ) -> str:
+    # v3.396 [SnsV9]: sns 는 새 디자인 → share/v9 (cards="0" 이면 `_nc` — 시작·끝 장면 끔).
+    #   legacy=True 는 구 v8 이름(재제작 무료 판정·보관함 하위호환용). wide/kakao 는 v8 그대로.
+    # v3.281 [52] → v3.282: 구간(clip_start, clip_end — 라우트 정규화값, 전 포맷). None 이면 기존 이름 불변.
     # v3.182: 로고 워터마크 도입(가시 출력 변경) → 캐시 v5 → v6 승격 + 스타일 md5 suffix.
+    # v3.214: ⑦ center 자막 기하·wide 커버 0.42H ④ 제목 마퀴 ⑧ PIL 배지 스트립 —
+    # 가시 출력 일괄 변경 → 캐시 v6 → v7 승격.
+    # v3.215: 정적 요소 PIL 사전 합성(렌더 경로 변경 — 출력 픽셀 동일 목표이나 스케일러
+    # 차이로 비트 비동일 가능) → 캐시 v7 → v8 승격. 구 v6/v7 객체는 잔존(자연 만료 —
+    # 삭제 금지), 보관함·object 프록시 하위호환. 기존 생성분은 다음 요청 시 1회 재과금.
     suffix = FORMATS.get(fmt, FORMATS["sns"])["suffix"]
-    st = _style_tuple(layout, shape, lyrics, font, fontcolor, bg, bgblur, bgcolor, bgalpha, fontbold, fontitalic, subpos)
-    return f"share/v6/{track_id}{suffix}{_style_suffix(*st)}.mp4"
+    st = _style_tuple(layout, shape, lyrics, font, fontcolor, bg, bgblur, bgcolor, bgalpha, fontbold, fontitalic, subpos,
+                      fontoutline, outlinecolor)
+    clip = _clip_tag(fmt, normalize_clip(fmt, clip_start, clip_end))
+    # v3.405: sns 새 디자인 2차(띠·그림자 제거·AI 표기 이동·글자 대체·구간 페이드) → v10. ver 로 구 버전 이름 지정 가능.
+    if ver:
+        sv = ver
+    elif fmt == "sns" and not legacy:
+        sv = SNS_CACHE_VER
+    else:
+        sv = "v8"
+    nc = "_nc" if (sv in ("v9", "v10") and fmt == "sns" and cards == "0") else ""
+    return f"share/{sv}/{track_id}{suffix}{_style_suffix(*st)}{nc}{clip}.mp4"
+
+
+# v3.275: 듀엣 보컬 라벨 — 줄 앞 `[Male] ` 등은 표시용에서 제거(가사 아님). `===` 구분선 줄은 스킵.
+_VOCAL_LABEL_RE = re.compile(r"^\s*\[(?:male|female|both|duet|남|여|함께)[^\]]*\]\s*", re.IGNORECASE)
+_SEPARATOR_RE = re.compile(r"^[=\-_*~\s]{3,}$")
+
+
+# v3.283(대표 "떠나자 지금도 가사가 없다"): v3.275 판정이 "일부 구간만 몰린" 정상 타임라인까지 통째로 숨겼다
+# (실측: 116초까지 정확하고 끝부분 18줄만 몰린 곡). → 몰린 줄만 빼고 나머지는 살린다(부분 복구).
+# 몰린 줄 = 길이 < 0.15s, 또는 0.5s 창에 시작 3개 이상 밀집한 무리. 가사 줄의 절반 이상이 몰렸으면 전면 붕괴(숨김).
+_SQUASH_DUR = 0.15
+_SQUASH_WIN = 0.5
+_COLLAPSE_RATIO = 0.5
+
+
+def _repair_timeline(raw: list) -> tuple:
+    """정렬 결과 부분 복구 — (살린 원본 세그먼트 목록, 상태). 상태: ok | repaired | collapsed | short.
+    태그 줄은 같은 시각의 가사 줄이 몰린 무리에 속하면 함께 제외(후렴 탐지 오염 방지). 순수 함수."""
+    if not isinstance(raw, list):
+        return [], "short"
+    items = []
+    for seg in raw:
+        if not isinstance(seg, dict):
+            continue
+        text = str(seg.get("text") or "").strip()
+        try:
+            st, en = float(seg.get("start")), float(seg.get("end"))
+        except (TypeError, ValueError):
+            continue
+        is_tag = bool(_SECTION_TAG_RE.match(text) or _SEPARATOR_RE.match(text)) if text else True
+        items.append({"seg": seg, "st": st, "en": en, "tag": is_tag})
+    lyr = [it for it in items if not it["tag"]]
+    n = len(lyr)
+    if n < 5:
+        return [it["seg"] for it in items], "short"
+    for it in lyr:
+        it["bad"] = (it["en"] - it["st"]) < _SQUASH_DUR
+    for i in range(n):
+        j = i
+        while j + 1 < n and lyr[j + 1]["st"] - lyr[i]["st"] <= _SQUASH_WIN:
+            j += 1
+        if j - i + 1 >= 3:
+            for k in range(i, j + 1):
+                lyr[k]["bad"] = True
+    bad_n = sum(1 for it in lyr if it["bad"])
+    if bad_n / n >= _COLLAPSE_RATIO:
+        return [], "collapsed"
+    if bad_n == 0:
+        return [it["seg"] for it in items], "ok"
+    bad_starts = [it["st"] for it in lyr if it["bad"]]
+    kept = []
+    for it in items:
+        if it["tag"]:
+            if any(abs(it["st"] - bs) <= 0.05 for bs in bad_starts):
+                continue
+        elif it["bad"]:
+            continue
+        kept.append(it["seg"])
+    return kept, "repaired"
+
+
+def _is_collapsed_timeline(raw: list) -> bool:
+    """전면 붕괴(가사 줄 절반 이상 몰림)만 True — 부분 몰림은 _repair_timeline 으로 살린다(v3.283)."""
+    return _repair_timeline(raw)[1] == "collapsed"
 
 
 def _filter_segments(raw: list) -> list:
@@ -198,7 +606,11 @@ def _filter_segments(raw: list) -> list:
         if not isinstance(seg, dict):
             continue
         text = str(seg.get("text") or "").strip()
-        if not text or _SECTION_TAG_RE.match(text):
+        if not text or _SECTION_TAG_RE.match(text) or _SEPARATOR_RE.match(text):
+            continue
+        # v3.275: 듀엣 보컬 라벨(`[Male] 가사…`) 표시용 제거 — 라벨만 있던 줄은 스킵
+        text = _VOCAL_LABEL_RE.sub("", text).strip()
+        if not text:
             continue
         try:
             start = float(seg.get("start"))
@@ -225,13 +637,35 @@ async def _fetch_lyric_segments(mongo, track: dict) -> list:
     2순위(v130 폴백): 결과가 [] 이면 track.recognized_timestamps (Wondera recognize
     파이프라인 저장분)를 동일 필터로 처리. 둘 다 없으면 [].
     """
-    segments = _filter_segments(await _generation_timestamps(mongo, track))
+    raw_gen = await _generation_timestamps(mongo, track)
+    # v3.275→v3.283: 전면 붕괴본은 서빙 금지, 부분 몰림은 몰린 줄만 제외하고 살린다
+    raw_gen, _ts_state = _repair_timeline(raw_gen)
+    if _ts_state in ("collapsed", "repaired"):
+        logger.warning(
+            "[share-video] lyric timeline %s track=%s kept=%d",
+            _ts_state, str(track.get("_id", ""))[:8], len(raw_gen),
+        )
+    segments = _filter_segments(raw_gen)
     source = "generation" if segments else "none"
     if not segments:
         recognized = _filter_segments(track.get("recognized_timestamps") or [])
         if recognized:
             segments = recognized
             source = "recognized"
+    # v3.327 MR(보컬 제거 파생곡) — 자체 타임스탬프가 없으면 원곡(source_track_id)의 가사 타이밍을 그대로 쓴다
+    #   (같은 음원에서 보컬만 뺀 곡이라 박자·길이 동일). 1단계만(원곡이 다시 파생곡이면 중단).
+    if not segments and track.get("source_track_id") and not track.get("_mr_source_lookup"):
+        try:
+            from bson import ObjectId as _OID
+            sid = str(track.get("source_track_id"))
+            if _OID.is_valid(sid):
+                src = await mongo.tracks.find_one({"_id": _OID(sid)})
+                if src and not src.get("source_track_id"):
+                    src["_mr_source_lookup"] = True
+                    segments = await _fetch_lyric_segments(mongo, src)
+                    source = "source_track" if segments else source
+        except Exception:
+            logger.exception("[share-video] MR source lyric lookup failed track=%s", str(track.get("_id", ""))[:8])
     logger.info(
         "[share-video] lyric segments source=%s count=%d track=%s",
         source, len(segments), str(track.get("_id", ""))[:8],
@@ -282,10 +716,15 @@ def _build_ass(
     segments: list, fmt: str = "sns",
     fontname: str = "NanumGothic", colour: str = "&H00FFFFFF",
     bold: int = 0, italic: int = 0, subpos: str = "low",
+    outline: int = 3, outline_colour: str = "&H00000000",
+    layout: str = "full", spacing: float = 0, shadow: int = 0,
+    back_colour: str = "&H00000000", blur: int = 0,
 ) -> str:
     """세그먼트 → ASS 자막 문자열 (포맷별 PlayRes/Alignment/MarginV).
 
     v3.181: fontname/colour 파라미터화 — 영상 디렉터 폰트·글자색 선택.
+    v3.209: outline(두께 3|0)/outline_colour(&H00BBGGRR) 파라미터화 — 테두리 on/off·색 선택.
+    v3.214 ⑦: layout 파라미터화 — MarginV 를 _subpos_positions(fmt, layout) 기하 유도.
     """
     spec = FORMATS.get(fmt, FORMATS["sns"])
     ass = spec["ass"]
@@ -302,20 +741,22 @@ def _build_ass(
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{fontname},{ass['fontsize']},{colour},{colour},&H00000000,"
-        f"&H00000000,{-1 if bold else 0},{-1 if italic else 0},0,0,100,100,0,0,1,3,0,{ass['alignment']},40,40,"
-        f"{_SUBPOS_MARGIN_V.get(fmt, _SUBPOS_MARGIN_V['sns']).get(subpos, ass['margin_v'])},1\n"
+        f"Style: Default,{fontname},{ass['fontsize']},{colour},{colour},{outline_colour},"
+        f"{back_colour},{-1 if bold else 0},{-1 if italic else 0},0,0,100,100,{spacing:g},0,1,{outline},{shadow},{ass['alignment']},"
+        f"{V9.SAFE_MARGIN_L if fmt == 'sns' else 40},{V9.SAFE_MARGIN_R if fmt == 'sns' else 40},"
+        f"{_subpos_positions(fmt, layout)['margin_v'].get(subpos, ass['margin_v'])},1\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     lines = []
+    blur_tag = ("{\\blur%d}" % blur) if blur else ""  # v3.405 부드러운 그림자(3.11 f-string 역슬래시 회피)
     for seg in segments:
         text = seg["text"].replace("{", "(").replace("}", ")")
         text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\N")
         lines.append(
             f"Dialogue: 0,{_ass_time(seg['start'])},{_ass_time(seg['end'])},"
-            f"Default,,0,0,0,,{text}\n"
+            f"Default,,0,0,0,,{blur_tag}{text}\n"
         )
     return header + "".join(lines)
 
@@ -351,6 +792,9 @@ def _build_ass_scroll(
     segments: list, fmt: str = "sns",
     fontname: str = "NanumGothic", colour: str = "&H00FFFFFF",
     bold: int = 0, italic: int = 0, subpos: str = "low",
+    outline: int = 3, outline_colour: str = "&H00000000",
+    layout: str = "full", spacing: float = 0, shadow: int = 0,
+    back_colour: str = "&H00000000", blur: int = 0,
 ) -> str:
     """세그먼트 → 스크롤 ASS 자막 문자열 (v152, 브라우저 가사 뷰 v150 미러).
 
@@ -361,11 +805,15 @@ def _build_ass_scroll(
     실패 없이 항상 문자열 반환 (예외는 호출부에서 잡아 _build_ass 로 폴백)."""
     spec = FORMATS.get(fmt, FORMATS["sns"])
     ass = spec["ass"]
-    layout = SCROLL_LAYOUT.get(fmt, SCROLL_LAYOUT["sns"])
-    # v3.183: 자막 위치(subpos)에 따라 스크롤 중앙 y 조정
-    cy = _SUBPOS_SCROLL_CY.get(fmt, _SUBPOS_SCROLL_CY["sns"]).get(subpos, layout["cy"])
-    rh, window = layout["rh"], layout["window"]
+    scroll_default = SCROLL_LAYOUT.get(fmt, SCROLL_LAYOUT["sns"])
+    # v3.183: 자막 위치(subpos)에 따라 스크롤 중앙 y 조정.
+    # v3.214 ⑦: layout 별 기하 유도 — center 는 rh/window 도 밴드 폭에 맞게 축소.
+    pos = _subpos_positions(fmt, layout)
+    cy = pos["scroll_cy"].get(subpos, scroll_default["cy"])
+    rh, window = pos["scroll_rh"], pos["scroll_window"]
     x = spec["width"] // 2
+    if fmt == "sns":  # v3.396: 오른쪽 좋아요 버튼 줄 회피 — 안전 영역 가운데
+        x = (V9.SAFE_MARGIN_L + spec["width"] - V9.SAFE_MARGIN_R) // 2
     # v3.181: 이벤트 인라인 색 재지정용 — "&H00BBGGRR" → "&HBBGGRR&"
     inline_colour = "&H" + colour[4:] + "&"
 
@@ -383,8 +831,11 @@ def _build_ass_scroll(
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         # Alignment=5 (\an5, 중앙 앵커) — 줄별로 \pos/\move 의 Y 가 세로 중앙점.
-        f"Style: Default,{fontname},{ass['fontsize']},{colour},{colour},&H00000000,"
-        f"&H00000000,{-1 if bold else 0},{-1 if italic else 0},0,0,100,100,0,0,1,3,0,5,40,40,0,1\n"
+        # v3.209: OutlineColour·Outline 파라미터화 (scroll 인라인 오버라이드 \1c·\alpha 는 무수정 —
+        # 스타일 기본값이 테두리 색·두께를 전달)
+        f"Style: Default,{fontname},{ass['fontsize']},{colour},{colour},{outline_colour},"
+        f"{back_colour},{-1 if bold else 0},{-1 if italic else 0},0,0,100,100,{spacing:g},0,1,{outline},{shadow},5,"
+        f"{V9.SAFE_MARGIN_L if fmt == 'sns' else 40},{V9.SAFE_MARGIN_R if fmt == 'sns' else 40},0,1\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
@@ -435,6 +886,8 @@ def _build_ass_scroll(
                     f"\\fscx{target_scale}\\fscy{target_scale})"
                 )
             text = esc(segments[j]["text"])
+            if blur:  # v3.405: 부드러운 그림자(투명 테두리 + blur → 그림자만 번짐)
+                override = f"\\blur{blur}" + override
             events.append(
                 f"Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,"
                 f"{{{override}}}{text}\n"
@@ -511,6 +964,22 @@ def _filter_path(path: str) -> str:
     return path.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
 
 
+CLIP_FADE_IN = 1.0    # v3.405(대표): 구간 자르기 — 시작은 서서히 커지고
+CLIP_FADE_OUT = 1.8   #   끝은 서서히 작아지게(디졸브)
+
+
+def _audio_fade_filter(clip_len, sns_dur: float, sns_fade) -> str:
+    """구간(clip) 영상이면 앞 페이드인 + 끝 페이드아웃, sns 3분 상한이면 끝 페이드아웃. 없으면 ""(순수)."""
+    if clip_len:
+        d = float(clip_len)
+        fi = min(CLIP_FADE_IN, d / 4)
+        fo = min(CLIP_FADE_OUT, d / 3)
+        return f"afade=t=in:st=0:d={fi:.2f},afade=t=out:st={max(0.0, d - fo):.2f}:d={fo:.2f}"
+    if sns_fade is not None:
+        return f"afade=t=out:st={sns_fade:.2f}:d={V9.FADE_SECONDS:.1f}"
+    return ""
+
+
 def _make_center_cover(ffmpeg: str, cover_path: str, out_path: str, size: int, shape: str) -> None:
     """v3.179: center 레이아웃용 마스킹된 정사각 커버 PNG 사전 생성 (1프레임 — geq 를
     본 영상 인코딩(프레임당)에 태우지 않기 위한 사전 패스).
@@ -535,10 +1004,199 @@ def _make_center_cover(ffmpeg: str, cover_path: str, out_path: str, size: int, s
         f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{alpha}'"
     )
     cmd = [ffmpeg, "-y", "-i", cover_path, "-frames:v", "1", "-vf", vf, out_path]
-    proc = subprocess.run(cmd, capture_output=True, timeout=60)
+    proc = subprocess.run(_nice_cmd(cmd), capture_output=True, timeout=60)  # v3.258 nice
     if proc.returncode != 0 or not os.path.exists(out_path):
         tail = (proc.stderr or b"").decode("utf-8", errors="replace")[-300:]
         raise ShareVideoError(f"center cover mask failed rc={proc.returncode}: {tail}")
+
+
+def _make_watermark_strip(fmt: str, out_path: str) -> int:
+    """v3.214 ⑧: 워터마크 스트립 PNG 런타임 렌더 (PIL) — 폭 W, 투명 배경 1장.
+
+    좌하단: 'AI 생성' 칩 — PlayerScreen 배지 재현·스케일업 (bg rgba(0,0,0,0.55)
+      rounded rect radius=0.6fs, padH=0.7fs, padV=0.3fs, 텍스트 rgba(255,255,255,0.85),
+      유사볼드 stroke 1 — 번들에 Bold ttf 없음).
+    우하단: 'MAIDOL' 록업 — M·DOL #FFFFFF, AI #A855F7(앱 상단바 로고 재현),
+      letterSpacing 1px, 박스 없음. 칩과 동일 fontsize·같은 베이스라인(수직 중앙 정렬).
+    좌 x=20, 우 끝 x=W−20. ffmpeg 기존 워터마크 입력 슬롯에 그대로 태워 overlay=0:y.
+
+    Returns: 스트립 높이(px, 짝수 보정). 실패 시 예외 (호출부에서 ShareVideoError 매핑).
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    spec = FORMATS.get(fmt, FORMATS["sns"])
+    width = spec["width"]
+    fs = _BADGE_FONTSIZE.get(fmt, 36)
+    font = ImageFont.truetype(os.path.join(FONTS_DIR, _FONT_FILE["basic"]), fs)
+    pad_h = int(round(fs * 0.7))
+    pad_v = int(round(fs * 0.3))
+    radius = max(4, int(round(fs * 0.6)))
+    stroke = 1  # 유사 볼드 (앱 배지 w700 대응)
+    ascent, descent = font.getmetrics()
+    text_h = ascent + descent
+    strip_h = text_h + pad_v * 2 + stroke * 2
+    strip_h += strip_h % 2  # yuv420p overlay 짝수 보정
+    img = Image.new("RGBA", (width, strip_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    text_y = (strip_h - text_h) // 2
+
+    # 좌측 'AI 생성' 칩 — 칩 박스는 스트립 전고(수직 중앙 기준)
+    chip_text = "AI 생성"
+    chip_tw = int(round(draw.textlength(chip_text, font=font))) + stroke * 2
+    chip_w = chip_tw + pad_h * 2
+    draw.rounded_rectangle(
+        [20, 0, 20 + chip_w, strip_h - 1], radius=radius, fill=(0, 0, 0, 140),  # 0.55α
+    )
+    draw.text(
+        (20 + pad_h + stroke, text_y), chip_text, font=font,
+        fill=(255, 255, 255, 217),  # 0.85α
+        stroke_width=stroke, stroke_fill=(255, 255, 255, 217),
+    )
+
+    # 우측 MAIDOL 록업 — 문자별 색 + letterSpacing 1px, 우측 끝 x=width−20
+    white = (255, 255, 255, 255)
+    chars = [("M", white), ("A", _BADGE_PURPLE), ("I", _BADGE_PURPLE),
+             ("D", white), ("O", white), ("L", white)]
+    letter_spacing = 1
+    widths = [draw.textlength(c, font=font) for c, _ in chars]
+    total_w = int(round(sum(widths))) + letter_spacing * (len(chars) - 1) + stroke * 2
+    x = float(width - 20 - total_w)
+    for (ch, colour), cw in zip(chars, widths):
+        draw.text((x + stroke, text_y), ch, font=font, fill=colour,
+                  stroke_width=stroke, stroke_fill=colour)
+        x += cw + letter_spacing
+    img.save(out_path)
+    logger.info(
+        "[watermark] strip rendered fmt=%s size=%dx%d fs=%d chip_w=%d lockup_w=%d",
+        fmt, width, strip_h, fs, chip_w, total_w,
+    )
+    return strip_h
+
+
+def _compose_static_background(
+    ffmpeg: str,
+    tmp_dir: str,
+    cover_path: str,
+    fmt: str,
+    layout: str,
+    shape: str,
+    bg: str,
+    bgblur: str,
+    bgcolor: str,
+    bgalpha: str,
+    track_id: str,
+    lyric_band=None,
+) -> str:
+    """v3.215: 정적 요소 사전 합성 — 완성된 배경 프레임 1장(PNG, W×H)을 PIL 로 렌더.
+
+    기존 ffmpeg filter_complex 의 정적 체인을 픽셀 배치 동일하게 PIL 로 치환한다.
+    ffmpeg → PIL 치환 대응표 (기하 불변 — 기존 상수·수식 그대로):
+
+      [0:v]scale=W:H:force_original_aspect_ratio=increase,crop=W:H (중앙 크롭)
+        → ImageOps.fit(cover, (W, H), centering=(0.5, 0.5))
+      boxblur={r}:2  (r=_BGBLUR_RADIUS[bgblur] | wide full 고정 20; power=2)
+        → ImageFilter.BoxBlur(r) 2회 적용
+      drawbox=c=black@0.45:t=fill        → Image.blend(base, 검정, 0.45)
+      drawbox=c=0x{bgcolor}@{a}:t=fill   → Image.blend(base, 색, a) (a=bgalpha/100)
+      [b][f]overlay=(W-w)/2:{oy}  (center 마스킹 커버 — _make_center_cover 산출 RGBA)
+        → alpha_composite(fg, ((W-size)//2, oy))
+          oy = round(H*0.42 - size/2) (wide) | int(H*0.32 - size/2) (기존 수식 동일)
+      [fg]scale=-2:900 + overlay=(W-w)/2:(H-h)/2  (wide full 센터 커버)
+        → resize((round(w0*900/h0) 짝수보정, 900)) 후 중앙 paste
+      [b9][N:v]overlay=0:{_WATERMARK_STRIP_Y[fmt]}  (워터마크 스트립)
+        → alpha_composite(strip, (0, H - strip_h - _WATERMARK_STRIP_MARGIN[fmt]))
+
+    center 커버 마스킹(geq)은 기존 _make_center_cover(ffmpeg 1프레임 패스)를 그대로
+    사용해 마스크 픽셀을 보존하고, 결과 PNG 를 PIL 로 합성만 한다.
+    wide 의 블러 배경은 고정 이미지 — 사전 합성에 포함 (kakao 15s 클립도 동일 구조).
+
+    Returns: 합성된 배경 PNG 경로. 실패 시 ShareVideoError.
+    """
+    from PIL import Image, ImageFilter, ImageOps
+
+    spec = FORMATS.get(fmt, FORMATS["sns"])
+    width, height = spec["width"], spec["height"]
+    try:
+        cover = Image.open(cover_path).convert("RGB")
+    except Exception as e:
+        raise ShareVideoError(f"cover decode failed: {e}") from e
+
+    # 공통 베이스: scale=W:H:force_original_aspect_ratio=increase,crop=W:H (중앙)
+    base = ImageOps.fit(cover, (width, height), method=Image.LANCZOS, centering=(0.5, 0.5))
+    _cover_box = None  # v3.405: 가운데 커버 위치(x0, y0, size, shape) — 'AI 생성' 배치용
+
+    if layout == "center":
+        # 커버 기하 — 기존 수식 그대로 (0.68 | wide 0.60, 짝수 보정)
+        size = int(min(width, height) * (0.60 if fmt == "wide" else 0.68))
+        size -= size % 2
+        center_cover_path = os.path.join(tmp_dir, "cover_center.png")
+        _make_center_cover(ffmpeg, cover_path, center_cover_path, size, shape)
+        # 배경 3모드 — bg_chain 치환 (boxblur=r:2 / drawbox t=fill)
+        if bg == "blur":
+            radius = _BGBLUR_RADIUS.get(bgblur, 24)
+            base = base.filter(ImageFilter.BoxBlur(radius)).filter(ImageFilter.BoxBlur(radius))
+            base = Image.blend(base, Image.new("RGB", (width, height), (0, 0, 0)), 0.45)
+        elif bg == "color" and _HEX6_RE.match(bgcolor or ""):
+            alpha = int(bgalpha) / 100.0 if bgalpha in STYLE_BGALPHAS else 0.45
+            colour = tuple(int(bgcolor[i:i + 2], 16) for i in (0, 2, 4))
+            base = Image.blend(base, Image.new("RGB", (width, height), colour), alpha)
+        else:  # clean
+            base = Image.blend(base, Image.new("RGB", (width, height), (0, 0, 0)), 0.45)
+        # overlay=(W-w)/2:{oy} — wide 0.42H(v3.214 ⑦ 상향) / 그 외 0.32H
+        if fmt == "wide":
+            oy = round(height * 0.42 - size / 2)
+        else:
+            oy = int(height * 0.32 - size / 2)
+            if fmt == "sns":
+                oy += 20  # v3.405: 위쪽 줄(로고·제목)과 가운데 커버 사이 여유 — 로고는 원래 크기 유지
+        fg = Image.open(center_cover_path).convert("RGBA")
+        base = base.convert("RGBA")
+        base.alpha_composite(fg, ((width - size) // 2, oy))
+        _cover_box = ((width - size) // 2, oy, size, shape)
+        logger.info(
+            "[share-video] center layout track=%s fmt=%s shape=%s size=%d oy=%d (precomposed)",
+            track_id, fmt, shape, size, oy,
+        )
+    elif fmt == "wide":
+        # wide full: 배경 crop-fill+boxblur=20:2, 전경 scale=-2:900 중앙 overlay
+        base = base.filter(ImageFilter.BoxBlur(20)).filter(ImageFilter.BoxBlur(20))
+        fg_w = int(round(cover.width * 900 / cover.height))
+        fg_w -= fg_w % 2  # scale=-2 짝수 보정 (ffmpeg 와 ±2px 내 동일 — 중앙 배치라 무영향)
+        fg = cover.resize((fg_w, 900), Image.LANCZOS)
+        base.paste(fg, ((width - fg_w) // 2, (height - 900) // 2))
+        base = base.convert("RGBA")
+    else:
+        # sns/kakao full: crop-fill 베이스 그대로
+        base = base.convert("RGBA")
+
+    if fmt == "sns":
+        # v3.396 [SnsV9]: 하단 워터마크 스트립 대신 새 배치(위쪽 로고·'AI 생성' 칩·가사 띠)
+        try:
+            V9.decorate_background(base, lyric_band, _cover_box)
+        except Exception as e:
+            raise ShareVideoError(f"sns v9 decorate failed: {e}") from e
+        logger.info("[SnsV9] background decorated track=%s band=%s", track_id, lyric_band)
+        bg_path = os.path.join(tmp_dir, "bg_static.png")
+        base.convert("RGB").save(bg_path)
+        return bg_path
+
+    # 워터마크 스트립 — overlay=0:{H-h-margin} 치환 (y 수치 동일)
+    wm_strip_path = os.path.join(tmp_dir, "wm_strip.png")
+    try:
+        wm_strip_h = _make_watermark_strip(fmt, wm_strip_path)
+    except Exception as e:
+        raise ShareVideoError(f"watermark strip render failed: {e}") from e
+    wm_y = height - wm_strip_h - _WATERMARK_STRIP_MARGIN.get(fmt, 20)
+    strip = Image.open(wm_strip_path).convert("RGBA")
+    base.alpha_composite(strip, (0, wm_y))
+    logger.info(
+        "[watermark] share strip-composite track=%s format=%s h=%d y=%d (precomposed)",
+        track_id, fmt, wm_strip_h, wm_y,
+    )
+
+    bg_path = os.path.join(tmp_dir, "bg_static.png")
+    base.convert("RGB").save(bg_path)
+    return bg_path
 
 
 def generate_share_video(
@@ -559,12 +1217,22 @@ def generate_share_video(
     fontbold: str = "0",
     fontitalic: str = "0",
     subpos: str = "low",
+    fontoutline: str = "1",
+    outlinecolor: str = "",
+    title: str = "",
+    clip_start=None,
+    clip_end=None,
+    cards: str = "1",
+    card_title: str = "",
+    card_artist: str = "",
 ) -> int:
     """커버+음원 다운로드 → ffmpeg 스틸영상 생성 → MinIO 업로드 (blocking).
 
     segments(v128): 가사 타임스탬프 목록 — 있으면 ASS 자막 burn-in(-r 10).
     fmt(v129): sns(9:16 전체) / wide(16:9 블러배경) / kakao(1080x2340 15s 클립).
     v3.179: layout(full|center)·shape(square|circle)·lyrics_mode(scroll|line) 스타일 축.
+    v3.214 ④: title — 가사 없는 곡(연주곡)일 때 자막 대신 제목 drawtext (폭 초과 시
+    140px/s 마퀴). 빈 문자열이면 현행(무자막 스틸). Inst 파생 트랙 제외는 라우트 책임.
     Returns: 생성된 mp4 크기(bytes). 실패 시 ShareVideoError.
 
     v205: heavy_job_slot 안에서 실행 (동시 상한). 이 함수는 blocking 이라
@@ -574,10 +1242,13 @@ def generate_share_video(
     """
     from .heavy_jobs import heavy_job_slot
 
-    with heavy_job_slot("share_video", f"{track_id}:{fmt}:{layout}:{shape}:{lyrics_mode}:{font}:{fontcolor}:{bg}:{bgblur}:{bgcolor}:{bgalpha}:{fontbold}:{fontitalic}:{subpos}"):
+    # v3.281 [52]: clip_start(kakao 사용자 지정 구간 — None=자동) 슬롯 키·impl 전달
+    with heavy_job_slot("share_video", f"{track_id}:{fmt}:{layout}:{shape}:{lyrics_mode}:{font}:{fontcolor}:{bg}:{bgblur}:{bgcolor}:{bgalpha}:{fontbold}:{fontitalic}:{subpos}:{fontoutline}:{outlinecolor}:{clip_start}:{clip_end}:{cards}"):
         return _generate_share_video_impl(
             track_id, cover_image_url, audio_url, segments, fmt, layout, shape, lyrics_mode,
             font, fontcolor, bg, bgblur, bgcolor, bgalpha, fontbold, fontitalic, subpos,
+            fontoutline, outlinecolor, title, clip_start, clip_end,
+            cards, card_title, card_artist,
         )
 
 
@@ -599,10 +1270,24 @@ def _generate_share_video_impl(
     fontbold: str = "0",
     fontitalic: str = "0",
     subpos: str = "low",
+    fontoutline: str = "1",
+    outlinecolor: str = "",
+    title: str = "",
+    clip_start=None,
+    clip_end=None,
+    cards: str = "1",
+    card_title: str = "",
+    card_artist: str = "",
 ) -> int:
+    # v3.282: 구간(clip_start, clip_end) — 라우트가 duration 으로 정규화한 값(캐시 키 그대로 사용).
+    # 여기서 다시 normalize_clip(멱등) — 직접 호출·v3.281 형태(start 단독, kakao) 방어.
+    _clip = normalize_clip(fmt, clip_start, clip_end)
+    clip_start, clip_end = _clip if _clip else (None, None)
     _style_kw = dict(layout=layout, shape=shape, lyrics=lyrics_mode, font=font,
                      fontcolor=fontcolor, bg=bg, bgblur=bgblur, bgcolor=bgcolor,
-                     bgalpha=bgalpha, fontbold=fontbold, fontitalic=fontitalic, subpos=subpos)
+                     bgalpha=bgalpha, fontbold=fontbold, fontitalic=fontitalic, subpos=subpos,
+                     fontoutline=fontoutline, outlinecolor=outlinecolor,
+                     clip_start=clip_start, clip_end=clip_end, cards=cards)
     ffmpeg = _get_ffmpeg_path()
     if not ffmpeg:
         raise ShareVideoError("ffmpeg not available")
@@ -611,25 +1296,30 @@ def _generate_share_video_impl(
     spec = FORMATS[fmt]
 
     segments = segments or []
+    _orig_segments = segments  # v3.281: seek 상한 재클램프 시 재기준용 원본
     # kakao(v129): 15초 클립 — t0 = 첫 가사 세그먼트 start−0.5s(음수면 0, 세그먼트 없으면 0).
     # ASS 시각은 t0 기준으로 offset 보정, 클립(0~15s) 범위 세그먼트만 포함.
+    # v3.282: 구간 지정 시(전 포맷) t0 = clip_start, 길이 = end−start, 걸친 줄은 0 으로 잘라 포함.
+    #   (음원 길이 상한 재클램프는 다운로드 후 probe 로. 캐시 키는 요청값 유지)
     clip_t0 = 0.0
-    clip_len = spec["clip"]
+    user_clip = _clip is not None
+    clip_len = (_clip[1] - _clip[0]) if user_clip else spec["clip"]
     if clip_len:
-        if segments:
-            clip_t0 = max(0.0, segments[0]["start"] - 0.5)
-        clipped = []
-        for seg in segments:
-            start = seg["start"] - clip_t0
-            end = min(seg["end"] - clip_t0, clip_len)
-            if 0 <= start < clip_len and end > start:
-                clipped.append({"text": seg["text"], "start": start, "end": end})
+        clip_t0 = float(_clip[0]) if user_clip else auto_clip_start(segments)
+        clipped = clip_segments(segments, clip_t0, clip_len, include_partial=user_clip)
         logger.info(
-            "[share-video] kakao clip track=%s t0=%.2f segments=%d→%d",
-            track_id, clip_t0, len(segments), len(clipped),
+            "[share-video] %s clip track=%s t0=%.2f len=%.1f segments=%d→%d",
+            fmt, track_id, clip_t0, clip_len, len(segments), len(clipped),
         )
+        if user_clip:
+            logger.info(
+                "[ShareVideo] clip_start=%.1f clip_end=%.1f track=%s fmt=%s segments=%d→%d",
+                _clip[0], _clip[1], track_id, fmt, len(segments), len(clipped),
+            )
         segments = clipped
     subtitled = bool(segments)
+    # v3.214 ④: 가사 없는 곡(연주곡) + 제목 존재 → 자막 대신 제목 drawtext (마퀴/정적)
+    title_mode = bool((title or "").strip()) and not subtitled
     minio_client = get_minio()
     with tempfile.TemporaryDirectory(prefix="share_video_") as tmp_dir:
         cover_ext = os.path.splitext(cover_image_url.split("?")[0])[1] or ".png"
@@ -647,54 +1337,53 @@ def _generate_share_video_impl(
         except Exception as e:
             raise ShareVideoError(f"audio download failed: {e}") from e
 
+        # v3.281→v3.282: 사용자 지정 구간 — DB duration_sec 누락·오차 대비, 실제 음원 길이로 재정규화.
+        # 끝이 음원을 넘으면 구간을 당기고 자막도 다시 재기준(캐시 키는 요청값 그대로).
+        # 재정규화가 "곡 전체"(None — sns/wide)로 접히면 전체 길이 경로로 전환.
+        if user_clip:
+            _probed = _probe_audio_duration(ffmpeg, audio_path)
+            if _probed > 0 and _clip[1] > _probed + 0.05:
+                _re = normalize_clip(fmt, _clip[0], _clip[1], _probed)
+                logger.warning(
+                    "[ShareVideo] clip=%.1f-%.1f track=%s capped→%s (audio=%.1fs)",
+                    _clip[0], _clip[1], track_id, _re, _probed,
+                )
+                if _re is None:
+                    clip_t0, clip_len = 0.0, spec["clip"]
+                    if clip_len:  # (kakao 는 None 으로 접히지 않음 — 방어)
+                        clip_t0 = auto_clip_start(_orig_segments)
+                        segments = clip_segments(_orig_segments, clip_t0, clip_len)
+                    else:
+                        segments = _orig_segments
+                else:
+                    clip_t0, clip_len = _re[0], _re[1] - _re[0]
+                    segments = clip_segments(_orig_segments, clip_t0, clip_len, include_partial=True)
+                subtitled = bool(segments)
+                title_mode = bool((title or "").strip()) and not subtitled
+
         width, height = spec["width"], spec["height"]
-        center_cover_path = None
-        if layout == "center":
-            # v3.179: 플레이어 느낌 — 블러+어둠막 배경 + 마스킹 정사각 커버 중앙 상단 오버레이.
-            # 마스크(geq)는 사전 1프레임 패스로 PNG 생성(본 인코딩 프레임당 geq 회피).
-            size = int(min(width, height) * (0.60 if fmt == "wide" else 0.68))
-            size -= size % 2  # 짝수 보정
-            center_cover_path = os.path.join(tmp_dir, "cover_center.png")
-            _make_center_cover(ffmpeg, cover_path, center_cover_path, size, shape)
-            # 세로 포맷: 커버 중심을 화면 32% 높이에(하단은 가사 영역), 가로: 정중앙
-            if fmt == "wide":
-                oy = f"(H-h)/2"
+        # v3.215: 정적 요소(커버 배치·배경·워터마크 스트립)를 PIL 배경 프레임 1장으로
+        # 사전 합성 — ffmpeg 에는 단일 -loop 입력 + 동적 필터(ASS/마퀴)만 남긴다.
+        compose_started = time.monotonic()
+        # v3.396 [SnsV9]: 가사 뒤 띠 위치 — 자막 배치(subpos·레이아웃·표시 방식)와 같은 좌표
+        _lyric_band = None
+        if False and fmt == "sns" and (subtitled or title_mode):  # v3.405(대표 "자막 뒤 까만 배경") — 가사 띠 제거
+            _pos = _subpos_positions(fmt, layout)
+            if subtitled and lyrics_mode != "line":
+                _lyric_band = (_pos["scroll_cy"].get(subpos, 1200), 520)
             else:
-                oy = str(int(height * 0.32 - size / 2))
-            # v3.182: 배경 3모드 — blur(강도별) / clean(원본+어둠막) / color(선택 색+투명도)
-            if bg == "blur":
-                radius = _BGBLUR_RADIUS.get(bgblur, 24)
-                bg_chain = f"boxblur={radius}:2,drawbox=c=black@0.45:t=fill"
-            elif bg == "color" and _HEX6_RE.match(bgcolor or ""):
-                alpha = int(bgalpha) / 100.0 if bgalpha in STYLE_BGALPHAS else 0.45
-                bg_chain = f"drawbox=c=0x{bgcolor}@{alpha:.2f}:t=fill"
-            else:  # clean
-                bg_chain = "drawbox=c=black@0.45:t=fill"
-            vf = (
-                f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},{bg_chain}[b];"
-                "[2:v]format=rgba[f];"
-                f"[b][f]overlay=(W-w)/2:{oy}"
-            )
-            logger.info(
-                "[share-video] center layout track=%s fmt=%s shape=%s size=%d",
-                track_id, fmt, shape, size,
-            )
-        elif fmt == "wide":
-            # 커버 split → (배경) 확대 crop-fill + 블러, (전경) 세로 900 중앙 overlay
-            vf = (
-                "[0:v]split=2[bg][fg];"
-                f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},boxblur=20:2[b];"
-                "[fg]scale=-2:900[f];"
-                "[b][f]overlay=(W-w)/2:(H-h)/2"
-            )
-        else:
-            # 커버가 화면을 다 못 채우면 확대 후 중앙 크롭으로 꽉 채움 (sns/kakao)
-            vf = (
-                f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height}"
-            )
+                _mv_line = _pos["margin_v"].get(subpos, spec["ass"]["margin_v"])
+                _lyric_band = (height - _mv_line - spec["ass"]["fontsize"] // 2, 260)
+        bg_static_path = _compose_static_background(
+            ffmpeg, tmp_dir, cover_path, fmt, layout, shape,
+            bg, bgblur, bgcolor, bgalpha, track_id, lyric_band=_lyric_band,
+        )
+        logger.info(
+            "[share-video] static precompose done track=%s format=%s layout=%s elapsed=%.2fs",
+            track_id, fmt, layout, time.monotonic() - compose_started,
+        )
+        # 동적 필터만 조립 — 자막(ASS)/제목 마퀴(drawtext). 없으면 filter 자체 생략.
+        vf = None
         if subtitled:
             ass_path = os.path.join(tmp_dir, "subs.ass")
             # v152: 스크롤 자막 우선 — 실패 시 기존 단일 줄(_build_ass) 로 폴백.
@@ -703,14 +1392,33 @@ def _generate_share_video_impl(
                 _fn = _FONT_NAME.get(font, "NanumGothic")
                 _fc = font_colour_ass(fontcolor)
                 _fb, _fi = int(fontbold == "1"), int(fontitalic == "1")
+                # v3.209: 자막 테두리 — off 면 두께 0, 색은 hex6 → ASS BGR(&H00BBGGRR)
+                _ol = 3 if fontoutline == "1" else 0
+                _oc = font_colour_ass(outlinecolor) if outlinecolor else "&H00000000"
+                # v3.393 [MVSub]: MV 자막 디자인 — 합성 기울임·자간·그림자
+                _mv = mv_sub_params(font, spec["ass"]["fontsize"], spec["height"])
+                if _mv:
+                    _fi = _mv["italic"]
+                    logger.info("[share-video] mv-sub track=%s format=%s spacing=%s shadow=%s",
+                                track_id, fmt, _mv["spacing"], _mv["shadow"])
+                _sp, _sh = _mv.get("spacing", 0), _mv.get("shadow", 0)
+                _bc, _bl = "&H00000000", 0
+                if _mv and _ol == 0:
+                    # v3.405(대표 "그림자를 부드럽게"): 테두리 없는 MV 자막 = 옅게 번지는 그림자.
+                    #   libass 는 테두리가 있으면 blur 를 테두리·그림자에만 건다 → 투명 테두리 1 + 반투명 그림자.
+                    _ol, _oc, _bc, _bl, _sh = 1, "&HFF000000", "&H70000000", 6, _sh + 1
+                logger.info(
+                    "[share-video] outline track=%s fontoutline=%s outlinecolor=%s ass=%s w=%d",
+                    track_id, fontoutline, outlinecolor or "default", _oc, _ol,
+                )
                 if lyrics_mode == "line":
-                    ass_body = _build_ass(segments, fmt, _fn, _fc, _fb, _fi, subpos)
+                    ass_body = _build_ass(segments, fmt, _fn, _fc, _fb, _fi, subpos, _ol, _oc, layout, _sp, _sh, _bc, _bl)
                     logger.info(
                         "[share-video] ass-line track=%s format=%s segments=%d",
                         track_id, fmt, len(segments),
                     )
                 else:
-                    ass_body = _build_ass_scroll(segments, fmt, _fn, _fc, _fb, _fi, subpos)
+                    ass_body = _build_ass_scroll(segments, fmt, _fn, _fc, _fb, _fi, subpos, _ol, _oc, layout, _sp, _sh, _bc, _bl)
                     events_count = ass_body.count("Dialogue:")
                     logger.info(
                         "[share-video] ass-scroll track=%s format=%s segments=%d "
@@ -726,7 +1434,11 @@ def _generate_share_video_impl(
                 ass_body = _build_ass(
                     segments, fmt,
                     _FONT_NAME.get(font, "NanumGothic"), font_colour_ass(fontcolor),
-                    int(fontbold == "1"), int(fontitalic == "1"), subpos,
+                    int(fontbold == "1"), int(fontitalic == "1" or font == "mv"), subpos,
+                    3 if fontoutline == "1" else 0,
+                    font_colour_ass(outlinecolor) if outlinecolor else "&H00000000",
+                    layout,
+                    **{k: v for k, v in mv_sub_params(font, spec["ass"]["fontsize"], spec["height"]).items() if k != "italic"},
                 )
             with open(ass_path, "w", encoding="utf-8") as f:
                 f.write(ass_body)
@@ -734,31 +1446,93 @@ def _generate_share_video_impl(
                 "[share-video] ass build track=%s format=%s segments=%d fontsdir=%s",
                 track_id, fmt, len(segments), FONTS_DIR,
             )
-            vf += f",ass='{_filter_path(ass_path)}':fontsdir='{_filter_path(FONTS_DIR)}'"
-        # v3.182 [watermark]: 가시 워터마크 = 로고 록업 PNG 오버레이(스플래시 로고와 동일 브랜딩).
-        wm_idx = 3 if center_cover_path else 2
-        wms = _WATERMARK_LOGO_SPEC[fmt]
-        vf += f"[b9];[{wm_idx}:v]scale=-1:{wms['h']}[wm9];[b9][wm9]overlay={wms['x']}:{wms['y']}"
-        logger.info(
-            "[watermark] share logo-overlay track=%s format=%s h=%d idx=%d",
-            track_id, fmt, wms["h"], wm_idx,
-        )
-        vf += "[v]"
-        # 자막 있으면 -r 20 (v152 스크롤 glide 부드럽게), 없으면 기존 -r 2 (스틸) — 3포맷 공통
-        frame_rate = "20" if subtitled else "2"
-        cmd = [ffmpeg, "-y", "-loop", "1", "-i", cover_path]
+            vf = f"[0:v]ass='{_filter_path(ass_path)}':fontsdir='{_filter_path(FONTS_DIR)}'"
+        elif title_mode:
+            # v3.214 ④: 연주곡 제목 drawtext — 폭 초과 시에만 우→좌 140px/s 무한 마퀴,
+            # 아니면 중앙 정적. y = subpos 밴드의 line 모드 좌표 (alignment 기준 환산).
+            # 제목은 textfile= 로 전달(이스케이프 불요) + expansion=none (모듈 상단 주석).
+            pos_mv = _subpos_positions(fmt, layout)["margin_v"].get(
+                subpos, spec["ass"]["margin_v"]
+            )
+            # sns/wide: alignment=2(하단 마진) → y = h−MarginV−th, kakao: alignment=8(상단) → y = MarginV
+            y_expr = str(pos_mv) if spec["ass"]["alignment"] == 8 else f"h-{pos_mv}-th"
+            x_expr = "if(gt(text_w,w-80),w-mod(t*140,text_w+w),(w-text_w)/2)"
+            fontfile = os.path.join(FONTS_DIR, _FONT_FILE.get(font, _FONT_FILE["basic"]))
+            title_path = os.path.join(tmp_dir, "title.txt")
+            with open(title_path, "w", encoding="utf-8") as f:
+                f.write(title.strip())
+            border = ""
+            if fontoutline == "1":
+                border = f":borderw=3:bordercolor=0x{_drawtext_hex(outlinecolor) if outlinecolor else '000000'}"
+            vf = (
+                f"[0:v]drawtext=fontfile='{_filter_path(fontfile)}'"
+                f":textfile='{_filter_path(title_path)}':expansion=none"
+                f":fontsize={spec['ass']['fontsize']}"
+                f":fontcolor=0x{_drawtext_hex(fontcolor)}{border}"
+                f":x='{x_expr}':y='{y_expr}'"
+            )
+            logger.info(
+                "[share-video] title-marquee track=%s format=%s layout=%s subpos=%s "
+                "margin_v=%d title_len=%d",
+                track_id, fmt, layout, subpos, pos_mv, len(title.strip()),
+            )
+        # v3.215: 워터마크 스트립은 _compose_static_background 에서 이미 합성됨 —
+        # 별도 -loop 입력·overlay 없음 (v3.214 ⑧ 스트립 렌더 자체는 그대로 재사용).
+        # v3.396 [SnsV9]: sns 길이(구간 길이 또는 음원 길이·3분 상한)와 시간 조건 레이어(♪ 줄·시작 타이틀·끝 장면)
+        _sns = fmt == "sns"
+        _sns_dur, _sns_fade = (0.0, None)
+        _extra_inputs: list = []
+        if _sns:
+            _probe = 0.0 if clip_len else _probe_audio_duration(ffmpeg, audio_path)
+            _sns_dur, _sns_fade = V9.output_duration(_probe, clip_len)
+            _cards = cards != "0"
+            _label_png = os.path.join(tmp_dir, "v9_label.png")
+            V9.render_label(_label_png, card_title or title, card_artist)
+            _extra_inputs.append(_label_png)
+            _idx_title = _idx_end = None
+            if _cards:
+                _title_png = os.path.join(tmp_dir, "v9_title.png")
+                V9.render_title_card(_title_png, card_title or title, card_artist)
+                _extra_inputs.append(_title_png)
+                _idx_title = 1 + len(_extra_inputs)
+            # v3.397: 끝 장면(app.maidol.ai.kr — 앱 유입 창구)은 시작 타이틀과 무관하게 항상
+            if _sns_dur > 0:
+                _end_png = os.path.join(tmp_dir, "v9_end.png")
+                V9.render_end_card(_end_png, cover_path)
+                _extra_inputs.append(_end_png)
+                _idx_end = 1 + len(_extra_inputs)
+            _start = "[0:v]"
+            if vf is not None:
+                vf += "[s9]"
+                _start = "[s9]"
+            _tail = V9.overlay_chain(_start, _sns_dur, _cards, 2, _idx_title, _idx_end)
+            vf = (vf + ";" + _tail) if vf is not None else _tail
+            logger.info("[SnsV9] layers track=%s dur=%.1f fade=%s cards=%s inputs=%d title_len=%d artist=%s",
+                        track_id, _sns_dur, _sns_fade, _cards, len(_extra_inputs),
+                        len(card_title or title or ""), bool(card_artist))
+        elif vf is not None:
+            vf += "[v]"
+        # 자막 있으면 -r 20 (v152 스크롤 glide 부드럽게), 없으면 기존 -r 2 (스틸) — 3포맷 공통.
+        # v3.214 ④: 제목 마퀴도 -r 20 (마퀴 이동 프레임 — 스틸 -r 2 금지)
+        # v3.215: -loop 이미지 입력의 -framerate 를 출력 -r 과 일치 — 기본 25fps 로
+        # 매 프레임 PNG 재디코드되던 낭비 제거 (입력 옵션이므로 -i 앞에 위치).
+        frame_rate = "20" if (subtitled or title_mode) else "2"
+        cmd = [ffmpeg, "-y", "-framerate", frame_rate, "-loop", "1", "-i", bg_static_path]
         if clip_len and clip_t0 > 0:
             cmd += ["-ss", f"{clip_t0:.3f}"]  # 음원 입력 seek (kakao 클립 시작점)
         cmd += ["-i", audio_path]
-        if center_cover_path:
-            cmd += ["-loop", "1", "-i", center_cover_path]  # v3.179: [2:v] 마스킹 커버
-        cmd += ["-loop", "1", "-i", WATERMARK_LOGO]  # v3.182: 워터마크 로고
+        for _img in _extra_inputs:  # v3.396 [SnsV9]: 입력 2.. = ♪ 줄·시작 타이틀·끝 장면 PNG
+            cmd += ["-framerate", frame_rate, "-loop", "1", "-i", _img]
+        if vf is not None:
+            cmd += ["-filter_complex", vf, "-map", "[v]"]
+        else:
+            cmd += ["-map", "0:v"]  # 동적 필터 없음 — 사전 합성 배경 그대로 (무자막 스틸)
         cmd += [
-            "-filter_complex", vf,
-            "-map", "[v]", "-map", "1:a",
+            "-map", "1:a",
             "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast",
             "-r", frame_rate, "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k",
+            *(["-af", _af] if (_af := _audio_fade_filter(clip_len, _sns_dur if _sns else 0.0, _sns_fade)) else []),
             "-shortest", "-movflags", "+faststart",
             # v137 [watermark]: 비가시 — 컨테이너 메타데이터 comment.
             *video_metadata_args(),
@@ -766,7 +1540,10 @@ def _generate_share_video_impl(
         # -loop 1 + -shortest 는 muxer interleave 로 영상이 음원보다 ~10s 길어질
         # 수 있어, 출력 길이를 -t 로 정확히 자름.
         # kakao: 고정 15s. 그 외: 음원 길이 probe (실패 시 -shortest 만).
-        if clip_len:
+        # v3.282: 사용자 구간 = end−start (input -ss 로 시작점 seek 후 -t 길이).
+        if _sns and _sns_dur > 0:
+            cmd += ["-t", f"{_sns_dur:.3f}"]  # v3.396: 구간 길이 또는 음원 길이(3분 상한)
+        elif clip_len:
             cmd += ["-t", f"{clip_len:.3f}"]
         else:
             audio_duration = _probe_audio_duration(ffmpeg, audio_path)
@@ -775,7 +1552,7 @@ def _generate_share_video_impl(
         cmd.append(out_path)
         started = time.monotonic()
         try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=SHARE_VIDEO_TIMEOUT)
+            proc = subprocess.run(_nice_cmd(cmd), capture_output=True, timeout=SHARE_VIDEO_TIMEOUT)  # v3.258 nice
         except subprocess.TimeoutExpired:
             logger.error(
                 "[share-video] ffmpeg timeout track=%s format=%s (%ss)",

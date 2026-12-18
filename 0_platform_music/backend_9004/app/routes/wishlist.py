@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/wishlist")
 
-ALLOWED_AD_CATEGORIES = {"상의", "하의", "신발", "장소"}
+ALLOWED_AD_CATEGORIES = {"상의", "하의", "신발", "모자", "가방", "장소"}  # v3.216: business.py ALLOWED 세트와 정합(모자·가방)
 
 
 def _short(user_id: str) -> str:

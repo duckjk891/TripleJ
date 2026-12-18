@@ -33,6 +33,7 @@ from ..database.postgres import get_pg
 from ..models.user import age_years
 from ..services import dm_service, points_service as svc
 from .admin import _log_admin_action
+from .notifications import push_notification
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ router = APIRouter(prefix="/api/admin/points", tags=["admin-points"])
 # 관리자 조정 1회 수량 상한 (오입력 방지 — v180 확정)
 MAX_ADJUST_AMOUNT = 10_000
 MAX_REASON_LEN = 200
+MAX_MESSAGE_LEN = 100
 REF_REASON_LEN = 40  # ref 임베드 사유 절단 길이(전문은 감사 details)
 
 MAX_EVENTS_LIMIT = 100
@@ -53,6 +55,9 @@ class AdjustBody(BaseModel):
     # 수동 검증으로 400 반환(pydantic 422 회피 — 비정수도 400 계약)
     amount: Any = None
     reason: str = ""
+    # 사용자 알림(알림 탭) — 기본 발송. message 는 사용자에게 보이는 문구(사유 reason 은 비공개)
+    notify: bool = True
+    message: str = ""
 
 
 async def _require_user(conn, user_id: str) -> str:
@@ -302,6 +307,13 @@ async def adjust_points(
                 content={"error": f"사유는 1~{MAX_REASON_LEN}자로 입력해주세요."},
             )
 
+        message = (body.message or "").strip()
+        if len(message) > MAX_MESSAGE_LEN:
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"사용자 알림 문구는 {MAX_MESSAGE_LEN}자 이하로 입력해주세요."},
+            )
+
         # ref — 시도별 유니크(uuid8) + 사유 요약 가시화(전문은 감사 details)
         ref = f"adm:{uuid.uuid4().hex[:8]}:{reason[:REF_REASON_LEN]}"
 
@@ -364,7 +376,25 @@ async def adjust_points(
         "[admin-points] adjust done admin=%s target=%s direction=%s amount=%d balance=%d",
         admin_tag, uid[:8], direction, amount, balance,
     )
-    return {"balance": balance, "event_ref": ref}
+    # 사용자 알림 (best-effort) — 실패해도 조정은 유지
+    notified = False
+    if body.notify:
+        try:
+            await push_notification(
+                get_mongo(),
+                user_id=uid,
+                ntype="star",
+                actor_id=str(current_user["id"]),
+                actor_nickname="MAIDOL",
+                target_type="star_grant" if direction == "grant" else "star_deduct",
+                preview=message or None,
+                extra={"amount": amount},
+            )
+            notified = True
+        except Exception:
+            logger.warning("[admin-points] adjust notify failed target=%s", uid[:8], exc_info=True)
+
+    return {"balance": balance, "event_ref": ref, "notified": notified}
 
 
 # ---------------------------------------------------------------------------

@@ -9,14 +9,16 @@ import math
 import uuid
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
 from ..config import settings
 from ..database.minio import get_minio
 from ..database.postgres import get_pg
 from ..database.mongodb import get_mongo
+from ..services import age_rating  # age1
 from ..services.media_urls import browser_image_url
+from ..services.recognition import serialize_recognition  # v3.251 — 공개 채널 아티스트 인지도
 
 router = APIRouter(prefix="/api/artists")
 logger = logging.getLogger(__name__)
@@ -142,14 +144,24 @@ async def get_artist(artist_id: str, conn=Depends(get_pg)):
     }
 
 
+async def _age_q_for_channel(request: Request, owner_id: str) -> dict:
+    """age1 — 채널 목록 연령 조건: 본인 채널은 그대로, 남의 채널은 보는 사람 등급(어린이 = 전체 등급만)."""
+    if not age_rating.filter_enabled():
+        return {}
+    if age_rating._uid_from_request(request) == owner_id:
+        return {}
+    return age_rating.mongo_filter(await age_rating.viewer_max_from_request(request))
+
+
 @router.get("/{artist_id}/tracks")
-async def get_artist_tracks(artist_id: str, limit: int = 20, character_id: str = Query(None)):
+async def get_artist_tracks(artist_id: str, request: Request, limit: int = 20, character_id: str = Query(None)):
     """Get tracks by a specific creator.
 
     v238 — character_id 쿼리 필터(선택): 채널 아티스트 탭에서 "그 아티스트로 만든 곡"만 조회.
     """
     mongo = get_mongo()
     q: dict = {"uploader_id": artist_id, "is_public": True}
+    q.update(await _age_q_for_channel(request, artist_id))  # age1
     if character_id:
         q["character_id"] = character_id.strip()[:64]
     cursor = mongo.tracks.find(q).sort("play_count", -1).limit(limit)
@@ -158,7 +170,7 @@ async def get_artist_tracks(artist_id: str, limit: int = 20, character_id: str =
 
 
 @router.get("/{artist_id}/characters")
-async def get_artist_characters(artist_id: str, limit: int = Query(20, ge=1, le=50)):
+async def get_artist_characters(artist_id: str, request: Request, limit: int = Query(20, ge=1, le=50)):
     """v237 — 기획사 채널 '아티스트' 탭: 해당 유저의 아티스트(캐릭터) 공개 목록.
 
     v238(대표): 시트 이미지 대신 발매 실적 중심 —
@@ -171,7 +183,8 @@ async def get_artist_characters(artist_id: str, limit: int = Query(20, ge=1, le=
     cursor = (
         mongo.characters.find(
             {"user_id": artist_id},
-            {"character_id": 1, "name": 1, "kind": 1, "created_at": 1},
+            {"character_id": 1, "name": 1, "kind": 1, "created_at": 1,
+             "recognition": 1},  # v3.251 — 인지도 동봉(읽기 전용 뷰어 관점)
         )
         .sort("created_at", 1)
         .limit(limit)
@@ -179,8 +192,9 @@ async def get_artist_characters(artist_id: str, limit: int = Query(20, ge=1, le=
     docs = await cursor.to_list(length=limit)
 
     # 공개 곡 1회 조회 → 파이썬에서 character_id별 그룹(곡 수·최신 커버·트랙 id 집합)
+    _aq = await _age_q_for_channel(request, artist_id)  # age1
     pub_tracks = await mongo.tracks.find(
-        {"uploader_id": artist_id, "is_public": True, "character_id": {"$ne": None}},
+        {"uploader_id": artist_id, "is_public": True, "character_id": {"$ne": None}, **_aq},
         {"character_id": 1, "cover_image_url": 1, "created_at": 1},
     ).sort("created_at", -1).to_list(length=500)
     by_char: dict = {}
@@ -193,7 +207,7 @@ async def get_artist_characters(artist_id: str, limit: int = Query(20, ge=1, le=
             g["latest_cover"] = t["cover_image_url"]  # created_at DESC — 첫 값이 최신
     # 공개 앨범 1회 조회 → 트랙 소속 기준 아티스트별 distinct 앨범 수
     pub_albums = await mongo.albums.find(
-        {"owner_id": artist_id, "is_public": True}, {"track_ids": 1},
+        {"owner_id": artist_id, "is_public": True, **_aq}, {"track_ids": 1},
     ).to_list(length=200)
     album_count: dict = {cid: 0 for cid in by_char}
     for a in pub_albums:
@@ -216,17 +230,20 @@ async def get_artist_characters(artist_id: str, limit: int = Query(20, ge=1, le=
             "track_count": g.get("count", 0),
             "album_count": album_count.get(cid, 0),
             "latest_cover_image": g.get("latest_cover"),
+            # v3.251 — 아티스트 인지도 as-is 동봉(부재 시 연습생 5 기본 — /character/list 동일 shape)
+            "recognition": serialize_recognition(d.get("recognition")),
         })
     logger.info("[artists] characters list artist=%s n=%d tracks=%d", artist_id[:8], len(out), len(pub_tracks))
     return {"characters": out}
 
 
 @router.get("/{artist_id}/albums")
-async def get_artist_albums(artist_id: str, limit: int = Query(20, ge=1, le=100)):
+async def get_artist_albums(artist_id: str, request: Request, limit: int = Query(20, ge=1, le=100)):
     """Public albums owned by a specific creator (newest first)."""
     mongo = get_mongo()
+    _aq = await _age_q_for_channel(request, artist_id)  # age1 — 앨범 등급(제목·커버)
     cursor = (
-        mongo.albums.find({"owner_id": artist_id, "is_public": True})
+        mongo.albums.find({"owner_id": artist_id, "is_public": True, **_aq})
         .sort("created_at", -1)
         .limit(limit)
     )

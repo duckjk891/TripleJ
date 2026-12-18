@@ -16,6 +16,9 @@ Collections:
   - dm_messages:      메시지 본문 (conversation_id, sender_id, text, read)
   - dm_blocks:        개별 차단 (blocker_id, blocked_id) — 대화 시작 전에도 가능
 
+v3.407: 보낸 메시지 삭제(soft — deleted_at/deleted_by, 원문 DB 보존·응답에서만 가림)·수정
+(edited_at, original_text 1회 보존, edit_history 최근 10개). 실시간 message_deleted/message_edited.
+
 게이트/영속화는 REST 단일화. WS 는 서버→클라 push 전용(전송 안 함).
 is_verified/is_banned/birth_date 는 매번 fresh Postgres 조회(세션 dict 불신).
 로그 prefix [dm] — user_id/conversation_id 앞 8자만, 본문 텍스트 원문 미로그.
@@ -32,11 +35,15 @@ from bson.errors import InvalidId
 from fastapi import HTTPException
 from pymongo.errors import DuplicateKeyError
 
+from ..config import settings
+from ..database.minio import get_minio
 from ..database.mongodb import get_mongo  # noqa: F401 (참조 편의)
 from ..database.redis import get_redis
 from ..models.user import is_under_14
+from .media_urls import browser_image_url
 from .official import get_official_id, is_official
 from .referral_service import REFERRAL_CODE_RE, normalize_code
+from . import kids_policy  # v3.232 F1 — 어린이 DM 방어(킬 스위치 OFF 면 no-op)
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +52,13 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 MAX_TEXT_LEN = 2000
 LAST_MESSAGE_SUMMARY_LEN = 200
+# v3.207 ⑥ — 이미지 첨부: feeds.py v3.111 image 블록 검증 관행 복제
+# (본인 prefix + 길이 상한 + `..` 차단 + MinIO 실존).
+MAX_IMAGE_OBJECT_NAME_LEN = 300
+DM_IMAGE_PLACEHOLDER = "(사진)"  # 대화 목록 last_message_text 용 (텍스트 없는 이미지 메시지)
+# v3.407 — 메시지 삭제·수정
+DM_DELETED_PLACEHOLDER = "삭제된 메시지예요"  # 삭제 메시지 직렬화 text·대화 목록 요약 공용
+EDIT_HISTORY_MAX = 10  # 수정 이력 보관 상한(최근 N개). 최초 원문은 original_text 로 별도 영구 보존
 DEFAULT_MESSAGE_LIMIT = 30
 MAX_MESSAGE_LIMIT = 100
 MAX_CONVERSATIONS = 200
@@ -55,6 +69,11 @@ DM_REQUIRE_MUTUAL = False
 # Redis pub/sub 채널 — 사용자별 이벤트 팬아웃
 DM_CHANNEL_PREFIX = "dm:user:"
 DM_CHANNEL_PATTERN = "dm:user:*"
+
+# v3.252 [Club] — 크루 단톡방 채널(클럽별). dm.py 단일 리스너가 함께 psubscribe 하고
+# 수신 워커에서 해당 클럽 멤버이면서 접속 중인 소켓에만 전달(멤버십 60s 캐시 — dm.py).
+CLUB_CHANNEL_PREFIX = "club:"
+CLUB_CHANNEL_PATTERN = "club:*"
 
 # 차단/정지/미성년 사실을 상대에게 드러내지 않는 일반 거부 문구
 _GENERIC_DENY = "메시지를 보낼 수 없습니다."
@@ -117,14 +136,40 @@ def _user_channel(uid) -> str:
     return f"{DM_CHANNEL_PREFIX}{uid}"
 
 
-def _serialize_message(doc: dict) -> dict:
+def _serialize_message(doc: dict, *, for_admin: bool = False) -> dict:
+    # v3.207 ⑥: image_object_name(sparse) → image_url 동봉. 텍스트 전용 메시지는
+    # 두 필드 모두 None — 구 앱은 미지의 필드를 무시하고 text 만 렌더(안전 강등).
+    image_object_name = doc.get("image_object_name")
+    # v3.274: 다중 이미지 — 배열 없으면 단일 필드를 1원소 배열로 승격해 동봉(신 앱 렌더 단일화).
+    # 구 앱은 미지의 image_object_names/image_urls 를 무시하고 단일 필드만 렌더(안전 강등).
+    names = doc.get("image_object_names") or ([image_object_name] if image_object_name else [])
+    text = doc.get("text")
+    # v3.407 — 삭제된 메시지: DB 원문(text·이미지)은 신고·CS 대응용으로 보존하되 사용자 응답에는 절대 싣지 않는다.
+    # text 는 빈 문자열 대신 안내 문구 — 구 앱(deleted 필드 모름)도 빈 말풍선 대신 "삭제된 메시지예요" 로 강등 렌더.
+    # for_admin(관리자 CS 케이스 화면)만 원문 유지 + deleted 표식.
+    deleted = bool(doc.get("deleted_at"))
+    if deleted and not for_admin:
+        text = DM_DELETED_PLACEHOLDER
+        image_object_name = None
+        names = []
     return {
         "id": str(doc["_id"]),
         "conversation_id": doc.get("conversation_id"),
         "sender_id": doc.get("sender_id"),
-        "text": doc.get("text"),
+        "text": text,
         "created_at": _iso(doc.get("created_at")),
         "read": bool(doc.get("read")),
+        "image_object_name": image_object_name,
+        "image_url": browser_image_url(image_object_name) if image_object_name else None,
+        "image_object_names": names,
+        "image_urls": [browser_image_url(n) for n in names],
+        # v3.359 [Governance] 상담 AI 가 보낸 답변 표식(앱: "AI 답변" 표시). 사람 답변·일반 메시지는 False.
+        "ai_generated": bool(doc.get("ai_generated")),
+        # v3.407 — 삭제·수정 표식(구 앱은 미지의 필드 무시)
+        "deleted": deleted,
+        "deleted_at": _iso(doc.get("deleted_at")),
+        "edited": bool(doc.get("edited_at")) and not deleted,
+        "edited_at": _iso(doc.get("edited_at")),
     }
 
 
@@ -221,9 +266,16 @@ async def assert_can_dm(conn, mongo, me_id, peer_id, existing_conv=None):
     me_row = await _fetch_gate_row(conn, me_id)
     if not me_row:
         _deny("verified", me_id, peer_id, 403, "본인인증 후 이용 가능합니다.")
+    # v3.233 F1 — 어린이(킬 스위치 ON)는 보호자 '친구와 메시지'(dm_friends) 허용 + 서로 팔로우일 때만 공식 외 DM.
+    # 어린이에게 ① 본인인증은 적용하지 않는다(보호자 동의·보호자 관리 확인으로 갈음 — 어린이는 본인인증 수단이 없음).
+    # 허용·맞팔이 아니면 아래 어린이 단계가 child_restricted 로 거부한다(v3.232 의 "본인인증" 안내 대신 어린이 안내).
+    # 성인·OFF 는 조회 0.
+    _kids_me_dm = None
+    if kids_policy.kids_enabled() and not peer_is_official and kids_policy.is_child_from_row(me_id, me_row["birth_date"]):
+        _kids_me_dm = await kids_policy.child_dm_friend_status(conn, me_id, peer_id)
     if peer_is_official:
         logger.info("[dm] official exempt me=%s", _short(me_id))
-    elif not me_row["is_verified"]:
+    elif not me_row["is_verified"] and _kids_me_dm is None:
         _deny("verified", me_id, peer_id, 403, "본인인증 후 이용 가능합니다.")
 
     # ② 상대 존재 & 자기자신 아님
@@ -236,6 +288,24 @@ async def assert_can_dm(conn, mongo, me_id, peer_id, existing_conv=None):
     # ③ 정지 계정 (사실 비노출 — 일반 문구)
     if me_row["is_banned"] or peer_row["is_banned"]:
         _deny("banned", me_id, peer_id, 403, _GENERIC_DENY)
+
+    # v3.232 F1 — 어린이 보호(추가 단계, 킬 스위치 ON 에서만): 나 또는 상대가 어린이이고 어느 쪽도 공식 계정이
+    # 아니면 거부. 공식 계정↔어린이는 양방향 허용(공지·고객센터 유지). 이미 읽은 행으로 판정(추가 조회는
+    # 공식 id 캐시 미스 때만). ①~⑥ 순서·문구 불변.
+    # 어린이 본인 → child_restricted 본문(앱 안내), 상대가 어린이 → 기존 ④와 같은 일반 문구(사실 비노출).
+    if kids_policy.kids_enabled() and not peer_is_official:
+        _me_child = kids_policy.is_child_from_row(me_id, me_row["birth_date"])
+        _peer_child = kids_policy.is_child_from_row(peer_id, peer_row["birth_date"])
+        if _me_child or _peer_child:
+            me_is_official = is_official(me_id) or (me_id == await get_official_id(conn))
+            if not me_is_official:
+                # v3.233 — 어린이 쪽마다 보호자 dm_friends 허용 + 서로 팔로우여야 통과(아니면 v3.232 와 같은 거부).
+                if _me_child and _kids_me_dm != "ok":
+                    _deny("child", me_id, peer_id, 403, kids_policy.child_restricted_detail(
+                        "dm", kids_policy.DM_FRIENDS_ONLY_MESSAGE if _kids_me_dm == "not_mutual" else None))
+                if _peer_child and await kids_policy.child_dm_friend_status(conn, peer_id, me_id) != "ok":
+                    _deny("child_peer", me_id, peer_id, 403, _GENERIC_DENY)
+                logger.info("[dm] kids friend allowed me=%s peer=%s", _short(me_id), _short(peer_id))
 
     # ④ 미성년 보호 — 수신자 미성년이면 팔로우 관계 필수 (사실 비노출)
     if is_under_14(peer_row["birth_date"]) and not await _peer_follows_me(
@@ -334,6 +404,17 @@ async def publish_to_user(uid, event: dict):
         await redis.publish(_user_channel(str(uid)), json.dumps(event))
     except Exception:
         logger.exception("[dm] publish failed uid=%s", _short(uid))
+
+
+async def publish_to_club(club_id, event: dict):
+    """v3.252 [Club] — 크루 채널(club:{club_id})로 이벤트 발행. 실패는 흡수(REST 폴백)."""
+    try:
+        redis = get_redis()
+        if redis is None:
+            return
+        await redis.publish(f"{CLUB_CHANNEL_PREFIX}{club_id}", json.dumps(event))
+    except Exception:
+        logger.exception("[dm] club publish failed club=%s", _short(club_id))
 
 
 # ---------------------------------------------------------------------------
@@ -490,18 +571,76 @@ async def get_messages(mongo, conversation_id, me_id, before=None, limit=DEFAULT
     return [_serialize_message(d) for d in docs]
 
 
-async def send_message(conn, mongo, me_id, conversation_id, text, notice_id=None) -> dict:
+def _validate_image_object_name(me_id: str, image_object_name) -> Optional[str]:
+    """v3.207 ⑥ — 이미지 첨부 검증 (feeds.py v3.111 image 블록 관행 복제).
+
+    본인 업로드(`dm/{user_id}/`) prefix 필수 + `..` 차단 + 길이 상한 + MinIO 실존.
+    빈값이면 None 반환(이미지 없음), 위반 시 HTTPException(400).
+    object_name 은 UUID 경로라 로그 허용(코드/토큰 아님) — 꼬리 40자만.
+    """
+    obj = str(image_object_name or "").strip()
+    if not obj:
+        return None
+    prefix = f"dm/{me_id}/"
+    if (
+        ".." in obj
+        or len(obj) > MAX_IMAGE_OBJECT_NAME_LEN
+        or not obj.startswith(prefix)
+    ):
+        logger.info("[dm] image_check invalid me=%s obj=%s", _short(me_id), obj[:40])
+        raise HTTPException(status_code=400, detail="이미지 정보가 올바르지 않습니다.")
+    try:
+        get_minio().stat_object(
+            bucket_name=settings.minio_bucket_images, object_name=obj,
+        )
+    except Exception:
+        logger.info("[dm] image_check missing me=%s obj=%s", _short(me_id), obj[-40:])
+        raise HTTPException(status_code=400, detail="존재하지 않는 이미지입니다.")
+    return obj
+
+
+MAX_IMAGES_PER_MESSAGE = 5  # v3.274: 한 메시지 이미지 상한 (앱 DM_MAX_IMAGES 와 짝)
+
+
+async def send_message(
+    conn, mongo, me_id, conversation_id, text, notice_id=None, image_object_name=None,
+    image_object_names=None,
+) -> dict:
     """메시지 전송 — 참여자 검증 + 게이트 재검사(대화존재 시 관계 skip) + 저장 +
     conversation last_* 갱신 + 상대 unread+1 + Redis publish `dm:user:{peer}`.
 
-    v194 `notice_id`(optional, 맨 끝 keyword): 공지(전체발송)로 배포된 사본만
+    v194 `notice_id`(optional, keyword): 공지(전체발송)로 배포된 사본만
     `notice_id` 필드를 갖는다 — 읽음 집계(notice_service._read_stats)의 유일한
     묶음 키. **값이 없으면 저장 문서는 기존과 완전히 동일**(사적 DM 무영향).
-    `_serialize_message` 는 명시적 화이트리스트라 응답 스키마도 불변 —
-    내부 식별자를 사용자에게 노출하지 않는다."""
+
+    v3.207 ⑥ `image_object_name`(optional, keyword): 이미지 첨부 — text 또는
+    image 중 최소 1개 필수. image 는 본인 `dm/{user_id}/` prefix + MinIO 실존
+    검증(_validate_image_object_name). 저장 문서에는 sparse 로만 기록되어
+    **값이 없으면 저장 문서·직렬화 값 기존과 동일**(구 앱 하위호환 — 구 앱은
+    image 필드를 무시하고 text 만 렌더). 이미지 단독 메시지의 대화 목록
+    last_message_text 는 "(사진)"."""
     me_id = str(me_id)
     text = (text or "").strip()
-    if not text or len(text) > MAX_TEXT_LEN:
+    # v3.274: 단일+배열 병합 → 장별 검증(본인 prefix·실존), 중복 제거, 상한 5장.
+    # 검증 실패 장은 조용히 버리지 않고 전체 거부 — 증빙 누락 오인 방지.
+    merged: list = []
+    for raw in ([image_object_name] if image_object_name else []) + list(image_object_names or []):
+        v = _validate_image_object_name(me_id, raw)
+        if not v:
+            raise HTTPException(status_code=400, detail="첨부 이미지가 유효하지 않습니다.")
+        if v not in merged:
+            merged.append(v)
+    if len(merged) > MAX_IMAGES_PER_MESSAGE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"이미지는 메시지당 최대 {MAX_IMAGES_PER_MESSAGE}장까지 첨부할 수 있습니다.",
+        )
+    image_object_name = merged[0] if merged else None
+    if not text and not image_object_name:
+        raise HTTPException(
+            status_code=400, detail=f"메시지는 1~{MAX_TEXT_LEN}자여야 합니다."
+        )
+    if text and len(text) > MAX_TEXT_LEN:
         raise HTTPException(
             status_code=400, detail=f"메시지는 1~{MAX_TEXT_LEN}자여야 합니다."
         )
@@ -527,21 +666,29 @@ async def send_message(conn, mongo, me_id, conversation_id, text, notice_id=None
     doc = {
         "conversation_id": cid,
         "sender_id": me_id,
-        "text": text,
+        "text": text or None,
         "created_at": now,
         "read": False,
     }
     # v194: 공지 배포 사본만 묶음 키를 갖는다(sparse) — 값 없으면 doc 불변
     if notice_id:
         doc["notice_id"] = str(notice_id)
+    # v3.207 ⑥: 이미지 첨부 사본만 필드를 갖는다(sparse) — 값 없으면 doc 불변
+    if image_object_name:
+        doc["image_object_name"] = image_object_name
+    # v3.274: 2장 이상일 때만 배열 sparse 저장(1장·무첨부 문서는 기존과 동일)
+    if len(merged) > 1:
+        doc["image_object_names"] = merged
     res = await mongo.dm_messages.insert_one(doc)
     doc["_id"] = res.inserted_id
 
+    # v3.207 ⑥: 이미지 단독 메시지는 목록 요약을 "(사진)" 으로 (구 앱 목록도 안전)
+    last_summary = text[:LAST_MESSAGE_SUMMARY_LEN] if text else DM_IMAGE_PLACEHOLDER
     await mongo.dm_conversations.update_one(
         {"_id": conv["_id"]},
         {
             "$set": {
-                "last_message_text": text[:LAST_MESSAGE_SUMMARY_LEN],
+                "last_message_text": last_summary,
                 "last_sender_id": me_id,
                 "last_at": now,
                 "updated_at": now,
@@ -561,11 +708,165 @@ async def send_message(conn, mongo, me_id, conversation_id, text, notice_id=None
     # 상대에게 실시간 push (본인은 REST 응답으로 echo)
     await publish_to_user(peer_id, event)
     logger.info(
-        "[dm] message sent conv=%s me=%s peer=%s len=%d notice=%s",
+        "[dm] message sent conv=%s me=%s peer=%s len=%d img=%s notice=%s",
         _short(cid), _short(me_id), _short(peer_id), len(text),
+        "y" if image_object_name else "-",
         _short(notice_id) if notice_id else "-",
     )
     return message
+
+
+# ---------------------------------------------------------------------------
+# v3.407 — 보낸 메시지 삭제·수정 (발신자 본인만, 기한 없음, 공식 CS 대화 포함)
+# ---------------------------------------------------------------------------
+# 원문 보존 원칙: 삭제는 soft delete(deleted_at/deleted_by 만 기록, text·이미지 필드는 그대로 DB 보존 —
+# 신고 증거·관리자 신고 큐(admin.py 원본 조회)·CS 대응용). 사용자 응답은 _serialize_message 가 가린다.
+# 수정은 최초 원문을 original_text 로 1회 보존 + edit_history(직전 문구들, 최근 EDIT_HISTORY_MAX 개).
+async def _get_own_message(mongo, conversation_id, message_id, me_id, action: str):
+    """삭제·수정 공통 검증 — 대화 404 / 참여자 403 / 메시지 404(다른 대화 소속 포함) / 발신자 본인 403."""
+    conv = await _get_conv(mongo, conversation_id)
+    if not conv:
+        logger.info("[dm] %s denied (conv not found) conv=%s me=%s", action, _short(conversation_id), _short(me_id))
+        raise HTTPException(status_code=404, detail="대화를 찾을 수 없습니다.")
+    if me_id not in (conv.get("participants") or []):
+        logger.info("[dm] %s denied (not participant) conv=%s me=%s", action, _short(conv["_id"]), _short(me_id))
+        raise HTTPException(status_code=403, detail="대화 참여자가 아닙니다.")
+    cid = str(conv["_id"])
+    try:
+        moid = ObjectId(str(message_id))
+    except (InvalidId, TypeError):
+        moid = None
+    msg = await mongo.dm_messages.find_one({"_id": moid, "conversation_id": cid}) if moid else None
+    if not msg:
+        logger.info("[dm] %s denied (msg not found) conv=%s msg=%s me=%s", action, _short(cid), _short(message_id), _short(me_id))
+        raise HTTPException(status_code=404, detail="메시지를 찾을 수 없어요.")
+    if str(msg.get("sender_id")) != me_id:
+        logger.info("[dm] %s denied (not sender) conv=%s msg=%s me=%s", action, _short(cid), _short(message_id), _short(me_id))
+        raise HTTPException(status_code=403, detail="내가 보낸 메시지만 바꿀 수 있어요.")
+    return conv, msg
+
+
+async def _update_preview_if_last(mongo, conv: dict, msg: dict, me_id: str, summary: str) -> bool:
+    """이 메시지가 대화의 마지막 메시지면 목록 요약(last_message_text)만 교체. last_at·unread 는 불변(정렬 유지).
+
+    send_message 는 메시지 created_at 과 대화 last_at 에 같은 now 를 쓰므로 (last_at==created_at && last_sender_id==me)
+    조건부 갱신이 '마지막 메시지' 판정 + 동시 새 메시지 경쟁 방지를 원자적으로 겸한다."""
+    created = msg.get("created_at")
+    if created is None:
+        return False
+    res = await mongo.dm_conversations.update_one(
+        {"_id": conv["_id"], "last_at": created, "last_sender_id": me_id},
+        {"$set": {"last_message_text": summary, "updated_at": _now()}},
+    )
+    return res.matched_count > 0
+
+
+async def _publish_message_change(conv: dict, me_id: str, event: dict) -> None:
+    """상대 + 본인(다른 기기·탭) 모두에게 발행. 실패는 publish_to_user 가 흡수."""
+    peer_id = _peer_of(conv, me_id)
+    if peer_id:
+        await publish_to_user(peer_id, event)
+    await publish_to_user(me_id, event)
+
+
+async def delete_message(mongo, conversation_id, message_id, me_id) -> dict:
+    """보낸 메시지 삭제(soft) — 발신자만. 이미 삭제면 멱등 200. 마지막 메시지면 목록 요약 '삭제된 메시지예요'.
+    실시간 `message_deleted` 를 상대·본인에게 발행."""
+    me_id = str(me_id)
+    conv, msg = await _get_own_message(mongo, conversation_id, message_id, me_id, "delete_message")
+    cid = str(conv["_id"])
+    mid = str(msg["_id"])
+    if msg.get("deleted_at"):
+        logger.info("[dm] delete_message already deleted conv=%s msg=%s me=%s", _short(cid), _short(mid), _short(me_id))
+        return {"message": _serialize_message(msg), "preview_updated": False, "last_message_text": None}
+    now = _now()
+    res = await mongo.dm_messages.update_one(
+        {"_id": msg["_id"], "deleted_at": None},
+        {"$set": {"deleted_at": now, "deleted_by": me_id}},
+    )
+    msg["deleted_at"] = now
+    msg["deleted_by"] = me_id
+    preview = await _update_preview_if_last(mongo, conv, msg, me_id, DM_DELETED_PLACEHOLDER)
+    message = _serialize_message(msg)
+    event = {
+        "type": "message_deleted",
+        "conversation_id": cid,
+        "message_id": mid,
+        "message": message,
+        "last_message_text": DM_DELETED_PLACEHOLDER if preview else None,
+    }
+    await _publish_message_change(conv, me_id, event)
+    logger.info(
+        "[dm] message deleted conv=%s msg=%s me=%s modified=%d preview=%s",
+        _short(cid), _short(mid), _short(me_id), res.modified_count, "y" if preview else "-",
+    )
+    return {"message": message, "preview_updated": preview, "last_message_text": event["last_message_text"]}
+
+
+async def edit_message(conn, mongo, conversation_id, message_id, me_id, text) -> dict:
+    """보낸 메시지 수정 — 발신자만, 삭제된 메시지 불가(409). 사진 메시지는 글 부분만 수정(빈 글 허용).
+    길이 규칙은 send_message 와 동일(1~MAX_TEXT_LEN, 사진 있으면 0 허용). 전송 게이트(assert_can_dm:
+    정지·차단·어린이 보호)를 재검사 — 차단된 상대에게 수정으로 새 내용을 보내는 우회 차단.
+    금칙어·어린이 검사(word_filter)는 라우트에서 send 와 같은 방식으로 선행."""
+    me_id = str(me_id)
+    text = (text or "").strip()
+    if len(text) > MAX_TEXT_LEN:
+        raise HTTPException(status_code=400, detail=f"메시지는 1~{MAX_TEXT_LEN}자여야 합니다.")
+    conv, msg = await _get_own_message(mongo, conversation_id, message_id, me_id, "edit_message")
+    cid = str(conv["_id"])
+    mid = str(msg["_id"])
+    if msg.get("deleted_at"):
+        logger.info("[dm] edit_message denied (deleted) conv=%s msg=%s me=%s", _short(cid), _short(mid), _short(me_id))
+        raise HTTPException(status_code=409, detail="삭제된 메시지는 수정할 수 없어요.")
+    has_images = bool(msg.get("image_object_name") or msg.get("image_object_names"))
+    if not text and not has_images:
+        raise HTTPException(status_code=400, detail=f"메시지는 1~{MAX_TEXT_LEN}자여야 합니다.")
+    old_text = msg.get("text") or ""
+    if text == old_text:
+        logger.info("[dm] edit_message no change conv=%s msg=%s me=%s", _short(cid), _short(mid), _short(me_id))
+        return {"message": _serialize_message(msg), "preview_updated": False, "last_message_text": None}
+
+    peer_id = _peer_of(conv, me_id)
+    # pending 대화의 수신자는 원래 보낸 메시지가 없지만, 방어적으로 send 와 같은 규칙 유지
+    if conv.get("status") == "pending" and me_id != conv.get("requester_id"):
+        _deny("pending_edit", me_id, peer_id, 403, "메시지 요청을 수락한 후에 답장할 수 있습니다.")
+    await assert_can_dm(conn, mongo, me_id, peer_id, existing_conv=conv)
+
+    now = _now()
+    set_fields = {"text": text or None, "edited_at": now}
+    if "original_text" not in msg:
+        set_fields["original_text"] = msg.get("text")  # 최초 원문 1회 영구 보존(이력 상한과 무관)
+    res = await mongo.dm_messages.update_one(
+        {"_id": msg["_id"], "deleted_at": None},
+        {
+            "$set": set_fields,
+            "$push": {"edit_history": {
+                "$each": [{"text": msg.get("text"), "replaced_at": now}],
+                "$slice": -EDIT_HISTORY_MAX,
+            }},
+        },
+    )
+    if res.matched_count == 0:
+        # 검증 직후 다른 기기에서 삭제된 경쟁
+        logger.info("[dm] edit_message lost race (deleted) conv=%s msg=%s me=%s", _short(cid), _short(mid), _short(me_id))
+        raise HTTPException(status_code=409, detail="삭제된 메시지는 수정할 수 없어요.")
+    msg.update(set_fields)
+    summary = text[:LAST_MESSAGE_SUMMARY_LEN] if text else DM_IMAGE_PLACEHOLDER
+    preview = await _update_preview_if_last(mongo, conv, msg, me_id, summary)
+    message = _serialize_message(msg)
+    event = {
+        "type": "message_edited",
+        "conversation_id": cid,
+        "message_id": mid,
+        "message": message,
+        "last_message_text": summary if preview else None,
+    }
+    await _publish_message_change(conv, me_id, event)
+    logger.info(
+        "[dm] message edited conv=%s msg=%s me=%s len=%d->%d preview=%s",
+        _short(cid), _short(mid), _short(me_id), len(old_text), len(text), "y" if preview else "-",
+    )
+    return {"message": message, "preview_updated": preview, "last_message_text": event["last_message_text"]}
 
 
 async def mark_read(mongo, conversation_id, me_id) -> dict:

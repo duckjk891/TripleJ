@@ -7,12 +7,15 @@ Supports model selection: single model or dual-model comparison.
 import asyncio
 import json
 import logging
+import re
 
 import anthropic
 from openai import AsyncOpenAI
 
 from ..config import settings
+from .ai_providers import claude_configured, make_anthropic_client, make_openai_client, openai_configured
 from ..constants.categories import CATEGORIES, CATEGORY_SET
+from .lyrics_directions import is_cue_tag_line  # v3.284 연출 태그 줄 판별(분량 통계)
 
 logger = logging.getLogger(__name__)
 
@@ -26,14 +29,14 @@ _anthropic_client = None
 def _get_client() -> AsyncOpenAI:
     global _client
     if _client is None:
-        _client = AsyncOpenAI(api_key=settings.openai_api_key)
+        _client = make_openai_client()
     return _client
 
 
 def _get_anthropic_client():
     global _anthropic_client
     if _anthropic_client is None:
-        _anthropic_client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
+        _anthropic_client = make_anthropic_client()
     return _anthropic_client
 
 
@@ -59,7 +62,7 @@ Output ONLY the lyrics with Suno-compatible metatags. No explanations, no commen
 
 ## SECTION TAGS (Required)
 Use these Suno metatags to structure the song:
-- [Intro] - Opening (instrumental or short vocal)
+- [Intro] - Short INSTRUMENTAL opening. Leave it EMPTY: write NO lyric lines under [Intro] (the vocal must enter cleanly after the groove is set; put any opening chant/ad-lib into the first [Verse] or a [Hook])
 - [Verse] or [Verse 1], [Verse 2] - Main story sections
 - [Pre-Chorus] - Tension builder before chorus
 - [Chorus] - The hook, most memorable part
@@ -80,14 +83,17 @@ Add vocal style hints inside section tags to guide Suno's vocal performance:
 
 Choose vocal directions that match the genre and mood naturally.
 
-## PERFORMANCE HINTS (Use sparingly in lyrics)
-Place these inline within lyrics for Suno vocal effects:
-- (ad-lib) - Improvised vocal fills
-- (harmonize) - Harmony vocal layer
-- (whisper) - Whispered delivery
-- (spoken) - Spoken word, not sung
-- (falsetto) - High register vocal
-- (echo) - Echo/reverb effect feel
+## LINE-LEVEL DELIVERY CUES (Use sparingly)
+To change the delivery of specific lines only, put a cue tag on its OWN line directly above those lines (cue tags are not sung):
+- [Whispered] - Whispered delivery
+- [Spoken Word] - Spoken, not sung
+- [Ad-libs] - Improvised vocal fills
+- [Harmonized] - Harmony vocal layer
+- [Falsetto] - High register vocal
+- [Echo] - Echo/reverb effect feel
+For a whole section, use the section tag form above instead (e.g. [Verse: soft, whispered]).
+NEVER write performance directions in parentheses — no (whisper), (spoken), (echo), (ad-lib), (harmonize), (falsetto), (속삭이듯), (천천히).
+Suno sings parenthesized text as backing vocals, and it breaks the lyric timing. Use parentheses ONLY for words that are actually sung as backing vocals or echoes, e.g. (oh oh), (사랑해).
 
 ## GENRE-SPECIFIC GUIDELINES
 Match the lyrics structure and language style to the genre:
@@ -109,8 +115,8 @@ Adjust tone and word choice based on mood:
 - **Romantic**: Intimate details, warmth, tender expressions
 
 ## STRUCTURAL RULES
-1. Each section: 2-4 lines
-2. Minimum structure: [Intro] + 2x[Verse] + [Pre-Chorus] + [Chorus] + [Bridge] + [Outro]
+1. Each section: 2-6 lines, following the LENGTH RANGE in the user message (choruses usually 4 lines) — EXCEPT [Intro], which has NO lyric lines (tag only)
+2. Minimum structure: [Intro] + 2x[Verse] + [Pre-Chorus] + [Chorus] + [Bridge] + [Outro] — UNLESS the user message asks for a SHORT SONG (about 1 minute); then follow its SHORT SONG rule exactly instead (it overrides this minimum). If the user message gives a LENGTH CAP (max sections / max lyric lines), never exceed it — the cap overrides this minimum (lyrics longer than the song make Suno skip or squeeze the last sections)
 3. Keep each line concise: under 25 characters for Korean, under 50 for English
 4. Total lyrics must stay under 3000 characters (Suno limit)
 5. Separate sections with a blank line
@@ -178,12 +184,13 @@ Do NOT put vocalist info in section tags. Put [Female], [Male], [Both] at the st
 1. Male and female parts should alternate naturally across verses
 2. Chorus lines should mostly use [Both]
 3. Bridge can be either voice for contrast
-4. Each section: 2-4 lines
-5. Minimum structure: [Intro] + [Verse] + [Verse] + [Pre-Chorus] + [Chorus] + [Verse] + [Chorus] + [Bridge] + [Chorus] + [Outro]
+4. Each section: 2-6 lines, following the LENGTH RANGE in the user message (choruses usually 4 lines) — EXCEPT [Intro], which is a short INSTRUMENTAL opening with NO lyric lines (tag only)
+5. Minimum structure: [Intro] + [Verse] + [Verse] + [Pre-Chorus] + [Chorus] + [Verse] + [Chorus] + [Bridge] + [Chorus] + [Outro] — UNLESS the user message asks for a SHORT SONG (about 1 minute); then follow its SHORT SONG rule exactly instead. If the user message gives a LENGTH CAP (max sections / max lyric lines), never exceed it — the cap overrides this minimum (drop the third [Verse] / a repeated [Chorus] first; lyrics longer than the song make Suno skip or squeeze the last sections)
 6. Keep each line concise: under 25 characters for Korean, under 50 for English
 7. Total lyrics must stay under 3000 characters (Suno limit)
 8. Separate sections with a blank line
 9. Do NOT include vocal style hints (soft, warm etc.) in the lyrics — those go in the style field
+10. NEVER write performance directions in parentheses — no (whisper), (spoken), (echo), (ad-lib), (속삭이듯). Suno sings parenthesized text as backing vocals and it breaks the lyric timing. Parentheses are ONLY for words actually sung as backing vocals, e.g. (oh oh)
 
 ## GENRE-SPECIFIC GUIDELINES
 - **발라드/Ballad**: Emotional duet conversation. He-said-she-said storytelling.
@@ -212,6 +219,188 @@ The object MUST have these keys:
 
 Put the full lyrics (duet header line + section tags + per-line vocal labels + newlines) inside the "lyrics" string. Do NOT place anything outside the JSON object.
 """
+
+
+# ── v3.281 [56] 짧은 곡(1분) 가사 분량 상한 ─────────────────────────────────
+# Suno 는 보컬곡 길이를 직접 지정받지 않고 가사 분량·구조로 길이가 정해진다 → 작사 단계에서 제한.
+# 앱 30초·1분 선택은 모두 duration_minutes=1 로 온다(utils/lyricsPrompt.ts mapDurationMinutes).
+SHORT_SONG_MAX_MINUTES = 1
+SHORT_SONG_MAX_SECTIONS = 3      # 가사가 있는 섹션 수 상한 ([Verse][Chorus][Outro])
+SHORT_SONG_MAX_LYRIC_LINES = 10  # 태그 줄 제외 가사 줄 수 상한
+SHORT_SONG_GUIDE_KO = (
+    "[짧은 곡 규칙] 약 1분 분량의 짧은 곡입니다. 이 규칙은 시스템 지시의 Minimum structure 보다 우선합니다. "
+    "구성은 반드시 [Intro](가사 없이 태그만) → [Verse] → [Chorus] → [Outro] 순서의 4개 태그만 쓰세요. "
+    "가사 줄은 전체 10줄 이내([Verse] 4줄, [Chorus] 4줄, [Outro] 1~2줄). "
+    "[Pre-Chorus]·[Bridge]·2절·후렴 반복은 쓰지 마세요."
+)
+
+
+# ── v3.283 2·3분 곡 가사 분량 상한(싱크 붕괴 예방) ──────────────────────────────
+# 가사가 곡 길이보다 많으면 Suno 가 끝 섹션(브릿지 끝·마지막 후렴·아웃트로)을 부르지 않거나 압축하고,
+# 그 줄들의 타임스탬프가 곡 끝에 몰린다(10-06 "떠나자 지금"). 1분은 위 짧은 곡 규칙이 담당.
+# 근거: v3.281 조사 — 1분 선택 68곡 실측 중앙값 135초·가사 섹션 8. 섹션 = 가사 줄이 있는 섹션([Intro] 빈 태그 제외).
+LENGTH_CAPS = {2: (6, 28), 3: (8, 40)}  # duration_minutes → (max_sections_with_lines, max_lyric_lines)
+
+# v3.299 [LyricsLen] 분량 하한 — v3.283 상한만 있고 하한이 없어, 곡 구조를 고르면 "각 섹션 2~3줄로 줄여"
+# 지시가 붙어 3분 선택에 가사 22줄·80초 곡(10-06 대표 "그래도 해야지 어떡해", 붐뱁 145BPM)이 나왔다.
+# 근거(10-07 실측 124곡): 가사 22~28줄 → 중앙값 139초, 28~34줄 → 157초, 60줄↑ → 206초. 빠른 랩은 줄당 ~4.3초.
+LENGTH_FLOORS = {2: 20, 3: 32, 4: 44, 5: 56}  # duration_minutes → 최소 가사 줄(태그 줄 제외)
+RAP_LINE_BONUS = 4  # 랩·힙합은 줄이 빨리 소모돼 하한·상한을 함께 올린다
+LENGTH_RETRY_RATIO = 0.85  # 결과가 하한의 85% 미만이면 1회 보강 재작성
+_RAP_GENRE_KEYS = ("힙합", "랩", "붐뱁", "트랩", "hip", "rap", "trap", "drill", "드릴")
+
+
+def _is_rap_song(genre, has_rap) -> bool:
+    if has_rap:
+        return True
+    g = str(genre or "").lower()
+    return any(k in g for k in _RAP_GENRE_KEYS)
+
+
+def _length_range(duration_minutes, genre=None, has_rap=None):
+    """(최소 줄, 최대 줄 또는 None) — 1분(짧은 곡)은 None(짧은 곡 규칙이 담당)."""
+    try:
+        dm = int(duration_minutes)
+    except (TypeError, ValueError):
+        return None
+    floor = LENGTH_FLOORS.get(dm)
+    if floor is None:
+        return None
+    cap = LENGTH_CAPS.get(dm)
+    max_lines = cap[1] if cap else None
+    if _is_rap_song(genre, has_rap):
+        floor += RAP_LINE_BONUS
+        if max_lines is not None:
+            max_lines += RAP_LINE_BONUS
+    return floor, max_lines
+
+
+def _length_cap_for(duration_minutes):
+    """2·3분이면 (섹션 상한, 줄 상한), 아니면 None. 1분(짧은 곡)·4·5분은 상한 없음."""
+    try:
+        return LENGTH_CAPS.get(int(duration_minutes))
+    except (TypeError, ValueError):
+        return None
+
+
+def _length_cap_guide_ko(duration_minutes, genre=None, has_rap=None) -> str:
+    """v3.299 — 분량 '범위'(하한~상한) 안내. 4·5분은 하한만."""
+    rng = _length_range(duration_minutes, genre, has_rap)
+    cap = _length_cap_for(duration_minutes)
+    if not rng:
+        return ""
+    lo, hi = rng
+    if hi is None:
+        return (
+            f"[LENGTH RANGE] 가사 줄은 전체 {lo}줄 이상(섹션 태그 줄 제외)으로 충분히 쓰세요 — 짧으면 곡이 선택한 길이보다 짧아집니다."
+        )
+    return (
+        f"[LENGTH RANGE] 가사 줄은 전체 {lo}~{hi}줄(섹션 태그 줄 제외), 가사가 있는 섹션은 {cap[0]}개 이하로 쓰세요. "
+        f"{lo}줄보다 짧으면 곡이 선택한 길이보다 크게 짧아지고, {hi}줄을 넘으면 끝부분이 잘립니다. "
+        "이 범위는 시스템 지시의 Minimum structure 보다 우선합니다 — 넘칠 것 같으면 3절·반복 후렴부터 빼고, 모자라면 각 섹션 줄 수를 늘리세요."
+    )
+
+
+def _is_short_song(duration_minutes) -> bool:
+    try:
+        return duration_minutes is not None and int(duration_minutes) <= SHORT_SONG_MAX_MINUTES
+    except (TypeError, ValueError):
+        return False
+
+
+def lyrics_shape_stats(lyrics: str) -> dict:
+    """v3.281 — 가사 모양 통계(순수 함수): 가사 있는 섹션 수·가사 줄 수·[Intro] 가사 유무.
+
+    듀엣 헤더([This song is a duet…] / ===)는 섹션·가사로 세지 않는다.
+    """
+    import re as _re
+    sections_with_lines = 0
+    lyric_lines = 0
+    intro_has_lyrics = False
+    cur_tag = None
+    cur_count = 0
+
+    def _flush():
+        nonlocal sections_with_lines, intro_has_lyrics
+        if cur_count > 0:
+            sections_with_lines += 1
+            if cur_tag and cur_tag.startswith("intro"):
+                intro_has_lyrics = True
+
+    for raw in (lyrics or "").splitlines():
+        line = raw.strip()
+        if not line or line == "===":
+            continue
+        if line.lower().startswith("[this song is"):
+            continue
+        # v3.284: 줄 단위 연출 태그(`[Whispered]` 등)는 섹션 경계도 가사 줄도 아니다(분량 상한 오탐 방지)
+        if is_cue_tag_line(line):
+            continue
+        m = _re.match(r"^\[([^\]]+)\]\s*$", line)
+        if m and not _re.match(r"^\[(female|male|both)\]", line, _re.I):
+            _flush()
+            cur_tag = m.group(1).strip().lower()
+            cur_count = 0
+            continue
+        lyric_lines += 1
+        cur_count += 1
+    _flush()
+    return {
+        "sections_with_lines": sections_with_lines,
+        "lyric_lines": lyric_lines,
+        "intro_has_lyrics": intro_has_lyrics,
+    }
+
+
+def _log_lyrics_shape(result: dict, duration_minutes, genre=None, has_rap=None) -> None:
+    """v3.281 — 결과 가사 분량 점검 로그(차단·절단 없음). 짧은 곡 상한 초과는 warning."""
+    try:
+        if not isinstance(result, dict):
+            return
+        st = lyrics_shape_stats(result.get("lyrics") or "")
+        over = _is_short_song(duration_minutes) and (
+            st["sections_with_lines"] > SHORT_SONG_MAX_SECTIONS
+            or st["lyric_lines"] > SHORT_SONG_MAX_LYRIC_LINES
+        )
+        _cap = _length_cap_for(duration_minutes)  # v3.283 — 2·3분 상한 초과도 warning(차단 없음)
+        _rng = _length_range(duration_minutes, genre, has_rap)  # v3.299 — 랩은 상한 +4
+        _hi = _rng[1] if (_rng and _rng[1] is not None) else (_cap[1] if _cap else None)
+        over_cap = bool(_cap) and (
+            st["sections_with_lines"] > _cap[0] or (_hi is not None and st["lyric_lines"] > _hi)
+        )
+        under = bool(_rng) and st["lyric_lines"] < _rng[0] * LENGTH_RETRY_RATIO  # v3.299 하한 미달 경고
+        _self_calls = len(_SELF_VOCATIVE_RE.findall(result.get("lyrics") or ""))  # v3.434 '나야' 호칭 의심(로그만)
+        if _self_calls:
+            logger.info("[SelfAddress] naya_like=%d model=%s", _self_calls, result.get("model"))
+        (logger.warning if (over or over_cap or under) else logger.info)(
+            "[lyrics] shape model=%s dm=%s sections=%d lines=%d intro_lyrics=%s%s",
+            result.get("model"), duration_minutes, st["sections_with_lines"], st["lyric_lines"],
+            st["intro_has_lyrics"],
+            " short-song OVER cap" if over else (" length OVER cap {}".format(_hi) if over_cap
+                                                 else (" length UNDER floor {}".format(_rng[0]) if under else "")),
+        )
+    except Exception as exc:  # 점검 로그 실패가 작사를 막지 않게
+        logger.warning("[lyrics] shape check failed: %s", exc)
+
+
+# v3.434 [SelfAddress] 자기에게 말하는 노래의 호칭 — 시점 "'나'가 '나 자신'에게"가 '나야'라는 어색한 부름말로
+# 옮겨지던 문제(DDui 신고 6b042779, 11-23). 프롬프트(시점·주제)에 자기 대화 표현이 있을 때만 규칙을 덧붙인다.
+_SELF_TALK_RE = re.compile(
+    r"나\s*자신|자기\s*자신|스스로|(?<![가-힣])나['’\"”)]*\s*(?:에게|한테)|독백|혼잣말"
+)
+SELF_ADDRESS_GUIDE_KO = (
+    "[호칭 규칙] 화자가 자기 자신에게 말을 거는 대목에서는 '나'를 이름처럼 부르지 마세요. "
+    "'나야', '나야,', '오늘의 나야', '지친 나야', '나여'처럼 '나'에 부르는 조사를 붙인 호칭은 한국어로 어색하므로 쓰지 않습니다. "
+    "자기 자신에게 건네는 말은 '너'를 문장 속 주어·목적어로 자연스럽게 쓰거나, 부르는 말 없이 '나'의 혼잣말로 쓰세요. "
+    "'너, ○○해'처럼 '너'를 쉼표로 끊어 부르는 말로 되풀이하지도 않습니다. "
+    "한 곡 안에서 둘을 뒤섞지 말고, 곡에 다른 사람인 '너'가 나오면 혼잣말로 쓰세요. "
+    "'내 마음아', '자신아' 같은 다른 어색한 부름말로 바꾸지도 마세요."
+)
+_SELF_VOCATIVE_RE = re.compile(r"(?<![가-힣])나(?:야|여)(?![가-힣])")
+
+
+def _needs_self_address_guide(prompt) -> bool:
+    return bool(_SELF_TALK_RE.search(prompt or ""))
 
 
 def _system_prompt_for(duet: bool) -> str:
@@ -313,6 +502,7 @@ def _build_user_message(
     structure: str = None,
     english_ratio: int = None,
     has_rap: bool = None,
+    extra_note: str = None,
 ) -> str:
     """Build user message for lyrics generation (shared by OpenAI and Claude paths)."""
     user_message = f"곡 설명: {prompt}"
@@ -326,24 +516,44 @@ def _build_user_message(
         user_message += "\nWrite lyrics in English."
     else:
         user_message += "\n한국어로 가사를 작성해주세요."
+        if _needs_self_address_guide(prompt):  # v3.434 [SelfAddress]
+            user_message += f"\n{SELF_ADDRESS_GUIDE_KO}"
 
     # v229 (B-12) — 4·5분 분량 가이드 추가 (기존 1~3 유지)
     duration_guide = {
-        1: "약 1분 분량의 가사를 작성해주세요. 최소 구성: Intro + Verse 1개 + Chorus + Outro.",
-        2: "약 2분 분량의 가사를 작성해주세요. 최소 구성: Intro + Verse 2개 + Chorus 반복 + Outro. 가사를 충분히 길게 작성해주세요.",
-        3: "약 3분 분량의 충분히 긴 가사를 작성해주세요. 최소 구성: Intro + Verse 3개 이상 + Pre-Chorus + Chorus 반복 + Bridge + Outro. 각 섹션의 가사를 3~4줄로 충분히 작성해주세요.",
+        # v3.281 [56] — 1분 선택인데 실측 중앙값 135초(섹션 8·가사 29줄, 10-04 실데이터 68건)였다.
+        # 시스템 프롬프트의 Minimum structure 와 충돌하지 않게 '짧은 곡 규칙'으로 상한을 명시한다.
+        1: SHORT_SONG_GUIDE_KO,
+        # v3.283 — 2·3분은 '충분히 길게' 대신 분량 상한(LENGTH_CAPS)을 함께 준다(아래 _length_cap_guide_ko).
+        2: "약 2분 분량의 가사를 작성해주세요. 기본 구성: Intro + Verse 2개 + Chorus 2회 + Outro.",
+        3: "약 3분 분량의 가사를 작성해주세요. 기본 구성: Intro + Verse 2~3개 + Pre-Chorus + Chorus 반복 + Bridge + Outro. 각 섹션의 가사는 4~6줄.",
         4: "약 4분 분량의 긴 가사를 작성해주세요. 최소 구성: Intro + Verse 3개 + Pre-Chorus + Chorus 3회 반복 + Bridge + Outro. 각 섹션 4줄 이상으로 풍성하게 작성해주세요.",
         5: "약 5분 분량의 매우 긴 가사를 작성해주세요. 최소 구성: Intro + Verse 4개 + Pre-Chorus + Chorus 3회 이상 반복 + Bridge + Final Chorus + Outro. 각 섹션 4줄 이상, 전체적으로 서사가 전개되도록 작성해주세요.",
     }
     guide = duration_guide.get(duration_minutes, duration_guide[2])
     user_message += f"\n{guide}"
+    # v3.283 — 2·3분 분량 상한 (알 수 없는 값은 위 가이드처럼 2분 취급)
+    _cap_dm = duration_minutes if duration_minutes in duration_guide else 2
+    _cap_guide = _length_cap_guide_ko(_cap_dm, genre, has_rap)
+    if _cap_guide:
+        user_message += f"\n{_cap_guide}"
 
     # v229 (B-12) — 곡 구조 강제: 클라이언트가 Suno 태그 시퀀스를 지정하면
     # 분량 가이드의 "최소 구성"보다 우선해 그 순서를 그대로 따르게 한다.
-    if structure:
+    if structure and _is_short_song(duration_minutes):
+        # v3.281 [56] — 1분 곡은 길이가 구조보다 우선(구조 강제가 3분 넘는 곡의 원인).
+        user_message += (
+            f"\n선택한 곡 구조({structure})는 참고만 하고, 1분 분량에 맞게 축약하세요 — 위 짧은 곡 규칙(섹션·줄 수 상한)이 우선입니다."
+        )
+        logger.info("[lyrics] short song: structure softened dm=%s structure=%s", duration_minutes, structure[:80])
+    elif structure:
         user_message += (
             f"\n곡 구조는 반드시 다음 섹션 순서를 그대로 따라주세요 (위 최소 구성보다 우선): {structure}"
         )
+        if _cap_guide:
+            # v3.299 [LyricsLen] — 구조 순서는 지키되 각 섹션 줄 수를 조절해 위 분량 범위(하한~상한)에 맞춘다.
+            # (v3.283 의 "2~3줄로 줄여" 지시가 3분 곡을 80초로 만든 원인 — 제거)
+            user_message += "\n섹션 순서는 그대로 두고, 각 섹션 줄 수를 늘리거나 줄여 위 분량 범위에 맞춰주세요 (Verse·Chorus 는 보통 4줄 이상)."
 
     # v229 (B-12) — 랩 파트 포함
     if has_rap:
@@ -364,6 +574,9 @@ def _build_user_message(
         if duet_sub_vocal_style:
             user_message += f"\n- 상대 보컬 느낌: {duet_sub_vocal_style} (이 느낌에 맞는 파트를 배분해주세요)"
 
+    if extra_note:  # v3.299 [LyricsLen] 분량 보강 재작성 지시
+        user_message += f"\n\n{extra_note}"
+
     return user_message
 
 
@@ -375,6 +588,7 @@ async def _generate_lyrics_openai(
     structure: str = None,
     english_ratio: int = None,
     has_rap: bool = None,
+    extra_note: str = None,
     model_name: str = None,
 ) -> dict:
     """Generate lyrics using OpenAI ChatGPT."""
@@ -386,6 +600,7 @@ async def _generate_lyrics_openai(
         prompt, genre, mood, style, duration_minutes, duet,
         duet_main_vocal_style, duet_sub_vocal_style, language,
         structure=structure, english_ratio=english_ratio, has_rap=has_rap,
+        extra_note=extra_note,
     )
 
     logger.info(
@@ -448,7 +663,9 @@ async def _generate_lyrics_claude(
     structure: str = None,
     english_ratio: int = None,
     has_rap: bool = None,
+    extra_note: str = None,
     model_name: str = "claude-opus-4-6",
+    strict: bool = False,
 ) -> dict:
     """Generate lyrics using Anthropic Claude."""
     client = _get_anthropic_client()
@@ -459,6 +676,7 @@ async def _generate_lyrics_claude(
         prompt, genre, mood, style, duration_minutes, duet,
         duet_main_vocal_style, duet_sub_vocal_style, language,
         structure=structure, english_ratio=english_ratio, has_rap=has_rap,
+        extra_note=extra_note,
     )
 
     # v77 — 단일 호출로 title+lyrics+categories 를 JSON 한 번에 산출.
@@ -487,6 +705,11 @@ async def _generate_lyrics_claude(
 
     raw = _first_text_block(lyrics_response).strip()
     parsed = _parse_lyrics_json(raw)
+    if strict:
+        stop = getattr(lyrics_response, "stop_reason", None)
+        if stop in ("refusal", "max_tokens") or not parsed["_parse_ok"] or not parsed["lyrics"]:
+            raise LyricsModelError("model={} stop={} parse_ok={} lyrics_len={}".format(
+                model, stop, parsed["_parse_ok"], len(parsed["lyrics"])))
 
     log = logger.warning if not parsed["_parse_ok"] else logger.info
     log(
@@ -500,6 +723,90 @@ async def _generate_lyrics_claude(
         "categories": parsed["categories"],
         "model": model,
     }
+
+
+class LyricsModelError(RuntimeError):
+    """기본 모델이 쓸 수 없는 응답(거절·빈 가사·형식 깨짐)을 준 경우 — 예비 모델로 넘기는 신호."""
+
+
+def default_lyrics_model() -> str:
+    """앱이 models 를 안 보낼 때의 가사 모델. LYRICS_MODEL 이 비면 기존과 같이 OPENAI_MODEL."""
+    return (getattr(settings, "lyrics_model", "") or "").strip() or settings.openai_model
+
+
+def fallback_lyrics_model() -> str:
+    m = (getattr(settings, "lyrics_fallback_model", "") or "").strip()
+    return "" if m == default_lyrics_model() else m
+
+
+def _lyrics_model_configured(model: str) -> bool:
+    if not model:
+        return False
+    return claude_configured() if model.startswith("claude-") else openai_configured()
+
+
+def lyrics_configured() -> bool:
+    """가사 기본 모델이나 예비 모델 중 하나라도 부를 수 있으면 True(라우트의 503 판단용)."""
+    return _lyrics_model_configured(default_lyrics_model()) or _lyrics_model_configured(fallback_lyrics_model())
+
+
+async def _length_retry(make_call, result, duration_minutes, genre=None, has_rap=None):
+    """v3.299 [LyricsLen] 결과 가사가 분량 하한의 85% 미만이면 1회 보강 재작성 — 더 긴(상한 이내) 쪽을 채택.
+
+    make_call(extra_note) → 같은 모델·입력으로 재호출. 실패·악화 시 원래 결과 유지(never raises).
+    """
+    rng = _length_range(duration_minutes, genre, has_rap)
+    if not rng or not isinstance(result, dict) or not result.get("lyrics"):
+        return result
+    lo, hi = rng
+    n1 = lyrics_shape_stats(result.get("lyrics") or "")["lyric_lines"]
+    if n1 >= lo * LENGTH_RETRY_RATIO:
+        return result
+    note = (
+        f"[분량 보강 요청] 직전에 쓴 가사는 {n1}줄로 너무 짧아 곡이 선택한 길이(약 {duration_minutes}분)보다 크게 짧아집니다. "
+        f"같은 주제·분위기·섹션 순서로, 가사 줄을 {lo}줄 이상" + (f" {hi}줄 이하" if hi else "") + "로 다시 써주세요."
+    )
+    logger.warning(
+        "[LyricsLen] short lyrics retry model=%s dm=%s lines=%d floor=%d cap=%s rap=%s",
+        result.get("model"), duration_minutes, n1, lo, hi, _is_rap_song(genre, has_rap),
+    )
+    try:
+        r2 = await make_call(note)
+    except Exception:
+        logger.exception("[LyricsLen] retry failed model=%s dm=%s — keep first result", result.get("model"), duration_minutes)
+        return result
+    n2 = lyrics_shape_stats((r2 or {}).get("lyrics") or "")["lyric_lines"] if isinstance(r2, dict) else 0
+    better = n2 > n1 and (hi is None or n2 <= int(hi * 1.15))
+    logger.info(
+        "[LyricsLen] retry result model=%s dm=%s first=%d second=%d chosen=%s",
+        result.get("model"), duration_minutes, n1, n2, "second" if better else "first",
+    )
+    return r2 if better else result
+
+
+async def _generate_default_claude(common_args: dict, duration_minutes, genre, has_rap) -> dict:
+    """기본 모델 = Claude(LYRICS_MODEL). 예외·거절·빈 가사면 예비 모델로 1회, 예비가 없으면 원래 예외."""
+    primary = default_lyrics_model()
+    backup = fallback_lyrics_model()
+
+    def _call(model: str, note: str = None, strict: bool = False):
+        if model.startswith("claude-"):
+            return _generate_lyrics_claude(**common_args, model_name=model, extra_note=note, strict=strict)
+        return _generate_lyrics_openai(**common_args, model_name=model, extra_note=note)
+
+    used = primary
+    try:
+        result = await _call(primary, strict=True)
+    except Exception as e:
+        if not _lyrics_model_configured(backup):
+            raise
+        logger.warning("[lyrics] default model=%s failed (%s) -> fallback=%s", primary, type(e).__name__, backup)
+        used = backup
+        result = await _call(backup)
+    # v3.299 [LyricsLen] — 실제로 쓴 모델로 보강 재작성(strict: 깨진 보강본은 버리고 첫 결과 유지)
+    return await _length_retry(
+        lambda note: _call(used, note, used.startswith("claude-")), result, duration_minutes, genre, has_rap,
+    )
 
 
 async def generate_lyrics(
@@ -521,7 +828,7 @@ async def generate_lyrics(
     Generate lyrics from a user prompt.
 
     Args:
-        models: List of model names to use. If None or empty, uses default OpenAI model.
+        models: List of model names to use. If None or empty, uses LYRICS_MODEL (empty = OPENAI_MODEL).
                  Supported: "gpt-4o-mini", "claude-opus-4-6", etc.
                  If two models given, runs both in parallel and returns comparison results.
 
@@ -545,19 +852,36 @@ async def generate_lyrics(
         has_rap=has_rap,
     )
 
+    # v3.428 — LYRICS_MODEL 이 Claude 면 그 모델이 기본, 실패 시 LYRICS_FALLBACK_MODEL 로 1회.
+    # 비어 있거나 OpenAI 모델이면 아래 기존 경로(OPENAI_MODEL) 그대로.
+    if not models and default_lyrics_model().startswith("claude-"):
+        result = await _generate_default_claude(common_args, duration_minutes, genre, has_rap)
+        _log_lyrics_shape(result, duration_minutes, genre, has_rap)
+        return result
+
     # Default behavior: use existing OpenAI model (backward compatible)
     if not models:
         result = await _generate_lyrics_openai(**common_args)
+        result = await _length_retry(  # v3.299 [LyricsLen]
+            lambda note: _generate_lyrics_openai(**common_args, extra_note=note),
+            result, duration_minutes, genre, has_rap,
+        )
+        _log_lyrics_shape(result, duration_minutes, genre, has_rap)  # v3.281
         return result
 
-    def _make_task(model_name: str):
+    def _make_task(model_name: str, extra_note: str = None):
         if model_name.startswith("claude-"):
-            return _generate_lyrics_claude(**common_args, model_name=model_name)
+            return _generate_lyrics_claude(**common_args, model_name=model_name, extra_note=extra_note)
         else:
-            return _generate_lyrics_openai(**common_args, model_name=model_name)
+            return _generate_lyrics_openai(**common_args, model_name=model_name, extra_note=extra_note)
 
     if len(models) == 1:
-        return await _make_task(models[0])
+        result = await _make_task(models[0])
+        result = await _length_retry(  # v3.299 [LyricsLen]
+            lambda note: _make_task(models[0], note), result, duration_minutes, genre, has_rap,
+        )
+        _log_lyrics_shape(result, duration_minutes, genre, has_rap)  # v3.281
+        return result
 
     # Two models: run in parallel
     results = await asyncio.gather(
@@ -571,6 +895,7 @@ async def generate_lyrics(
     for r in results:
         if isinstance(r, Exception):
             continue
+        _log_lyrics_shape(r, duration_minutes, genre, has_rap)  # v3.281
         valid_results.append(r)
 
     if len(valid_results) == 0:

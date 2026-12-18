@@ -34,6 +34,7 @@ from ..database.mongodb import get_mongo
 from ..database.postgres import get_pg
 from .admin import _log_admin_action
 from .business import (
+    _pw_fingerprint,
     build_dashboard_data,
     build_item_insights_data,
     build_item_stars_data,
@@ -531,3 +532,206 @@ async def set_item_hidden(
         admin_tag, item_id, hidden, str(item.get("user_id"))[:8],
     )
     return {"item_id": item_id, "hidden": hidden, "changed": True}
+
+
+# ---------------------------------------------------------------------------
+# 7. v3.379 광고주 계정 발급·임시 비밀번호 재발급 (광고주 사이트 business.maidol.ai.kr)
+# ---------------------------------------------------------------------------
+# 임시 비밀번호는 응답으로 한 번만 돌려준다(저장·로그 금지). 광고주는 첫 로그인 때 새 비밀번호를 정한다
+# (business_profiles.must_change_password). 이메일·회사명 값은 로그에 남기지 않는다(감사 로그 details 에만).
+_TEMP_PW_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"  # 헷갈리는 0·O·1·l·I 제외
+_INQUIRY_STATUSES = {"new", "done"}
+
+
+def _gen_temp_password(length: int = 12) -> str:
+    """영문·숫자 섞인 임시 비밀번호(가입 규칙 validate_password 충족 보장)."""
+    import secrets
+
+    while True:
+        pw = "".join(secrets.choice(_TEMP_PW_ALPHABET) for _ in range(length))
+        if any(c.isalpha() for c in pw) and any(c.isdigit() for c in pw):
+            return pw
+
+
+def _hash_pw(pw: str) -> str:
+    import bcrypt
+
+    return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+
+
+class AdvertiserCreateBody(BaseModel):
+    email: str
+    company_name: str
+    contact_name: Optional[str] = ""
+    contact_phone: Optional[str] = ""
+
+
+class InquiryUpdateBody(BaseModel):
+    status: Optional[str] = None
+    memo: Optional[str] = None
+
+
+@router.post("/advertisers", status_code=201)
+async def create_advertiser(
+    body: AdvertiserCreateBody,
+    current_user=Depends(get_admin_user),
+    conn=Depends(get_pg),
+):
+    """광고주 계정 만들기 — users(role=customer) + business_profiles(회사 정보 정본·must_change_password).
+
+    닉네임 = 회사명(앱에 노출될 일은 없지만 users.nickname NOT NULL). 동의·추천코드·가입 보너스 없음(계약 기반 계정).
+    """
+    admin_tag = str(current_user["id"])[:8]
+    email = (body.email or "").strip().lower()
+    company = " ".join((body.company_name or "").split())
+    contact_name = (body.contact_name or "").strip()[:50]
+    contact_phone = (body.contact_phone or "").strip()[:40]
+    if not email or "@" not in email or " " in email or "." not in email.split("@")[-1] or len(email) > 120:
+        return JSONResponse(status_code=400, content={"error": "이메일 주소를 다시 확인해 주세요."})
+    if not company or len(company) > 50:
+        return JSONResponse(status_code=400, content={"error": "회사(브랜드)명은 1~50자로 입력해 주세요."})
+    logger.info("[admin-ads] advertiser create enter admin=%s", admin_tag)
+    try:
+        exists = await conn.fetchval("SELECT 1 FROM users WHERE LOWER(email) = $1", email)
+        if exists:
+            return JSONResponse(status_code=409, content={"error": "이미 가입된 이메일입니다. 다른 이메일을 쓰거나, 기존 계정의 역할을 광고주로 바꿔 주세요."})
+        temp_pw = _gen_temp_password()
+        pw_hash = _hash_pw(temp_pw)
+        row = await conn.fetchrow(
+            """INSERT INTO users (email, password_hash, nickname, account_status, role)
+               VALUES ($1, $2, $3, 'active', 'customer')
+               RETURNING id::text AS id, created_at""",
+            email, pw_hash, company,
+        )
+        uid = row["id"]
+        now = datetime.now(timezone.utc)
+        await get_mongo().business_profiles.update_one(
+            {"user_id": uid},
+            {"$set": {
+                "company_name": company,
+                "contact_name": contact_name,
+                "contact_phone": contact_phone,
+                "must_change_password": True,
+                "temp_pw_fp": _pw_fingerprint(pw_hash),
+                "updated_at": now,
+            }, "$setOnInsert": {"user_id": uid, "industry": "", "created_at": now, "created_by_admin": str(current_user["id"])}},
+            upsert=True,
+        )
+    except Exception:
+        logger.exception("[admin-ads] advertiser create failed admin=%s", admin_tag)
+        return JSONResponse(status_code=500, content={"error": "광고주 계정을 만들 수 없습니다."})
+    try:
+        await _log_admin_action(conn, str(current_user["id"]), "ads_advertiser_create", "user", uid,
+                                {"company_name": company, "email": email})
+    except Exception:
+        logger.warning("[admin-ads] advertiser create audit failed admin=%s", admin_tag, exc_info=True)
+    logger.info("[admin-ads] advertiser create done admin=%s target=%s", admin_tag, uid[:8])
+    return {"user_id": uid, "email": email, "company_name": company, "temp_password": temp_pw}
+
+
+@router.post("/advertisers/{user_id}/reset-password")
+async def reset_advertiser_password(
+    user_id: str,
+    current_user=Depends(get_admin_user),
+    conn=Depends(get_pg),
+):
+    """광고주 임시 비밀번호 다시 발급 — 기존 로그인(세션) 끊고, 첫 로그인 때 새 비밀번호를 정하게 한다."""
+    from ..database.redis import get_redis
+
+    admin_tag = str(current_user["id"])[:8]
+    uid = _parse_user_uuid(user_id)
+    row = await conn.fetchrow("SELECT role, email FROM users WHERE id = $1", uuid.UUID(uid))
+    if not row:
+        return JSONResponse(status_code=404, content={"error": "사용자를 찾을 수 없습니다."})
+    if (row["role"] or "user") != "customer":
+        return JSONResponse(status_code=400, content={"error": "광고주 계정만 임시 비밀번호를 다시 발급할 수 있습니다."})
+    temp_pw = _gen_temp_password()
+    pw_hash = _hash_pw(temp_pw)
+    try:
+        await conn.execute("UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2", pw_hash, uuid.UUID(uid))
+        await get_mongo().business_profiles.update_one(
+            {"user_id": uid},
+            {"$set": {"must_change_password": True, "temp_pw_fp": _pw_fingerprint(pw_hash), "updated_at": datetime.now(timezone.utc)},
+             "$setOnInsert": {"user_id": uid, "company_name": "", "industry": "", "contact_name": "", "contact_phone": "",
+                              "created_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+        try:
+            await get_redis().delete(f"session:{uid}")  # 옛 토큰으로 계속 쓰지 못하게(get_current_user 가 세션 확인)
+        except Exception:
+            logger.warning("[admin-ads] reset pw session delete failed target=%s", uid[:8], exc_info=True)
+    except Exception:
+        logger.exception("[admin-ads] reset pw failed admin=%s target=%s", admin_tag, uid[:8])
+        return JSONResponse(status_code=500, content={"error": "임시 비밀번호를 발급할 수 없습니다."})
+    try:
+        await _log_admin_action(conn, str(current_user["id"]), "ads_advertiser_reset_password", "user", uid, {})
+    except Exception:
+        logger.warning("[admin-ads] reset pw audit failed admin=%s", admin_tag, exc_info=True)
+    logger.info("[admin-ads] reset pw done admin=%s target=%s", admin_tag, uid[:8])
+    return {"user_id": uid, "email": row["email"], "temp_password": temp_pw}
+
+
+# ---------------------------------------------------------------------------
+# 8. v3.379 입점·광고 문의 (광고주 사이트 문의 양식 → Mongo business_inquiries)
+# ---------------------------------------------------------------------------
+@router.get("/inquiries")
+async def list_inquiries(
+    status: str = Query("all"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(30, ge=1, le=100),
+    current_user=Depends(get_admin_user),
+):
+    if status not in _INQUIRY_STATUSES | {"all"}:
+        return JSONResponse(status_code=400, content={"error": "상태 값이 올바르지 않습니다."})
+    coll = get_mongo().business_inquiries
+    query = {} if status == "all" else {"status": status}
+    total = await coll.count_documents(query)
+    docs = await coll.find(query, {"ip_hash": 0}).sort("created_at", -1).skip((page - 1) * limit).limit(limit).to_list(length=limit)
+    items = []
+    for d in docs:
+        items.append({
+            "id": str(d["_id"]),
+            "company": d.get("company", ""),
+            "contact_name": d.get("contact_name", ""),
+            "email": d.get("email", ""),
+            "phone": d.get("phone", ""),
+            "channel_url": d.get("channel_url", ""),
+            "message": d.get("message", ""),
+            "status": d.get("status", "new"),
+            "memo": d.get("memo", ""),
+            "created_at": _iso(d.get("created_at")),
+            "updated_at": _iso(d.get("updated_at")),
+        })
+    new_count = await coll.count_documents({"status": "new"})
+    logger.info("[admin-ads] inquiries list admin=%s status=%s total=%d", str(current_user["id"])[:8], status, total)
+    return {"items": items, "total": total, "page": page, "limit": limit, "new_count": new_count}
+
+
+@router.patch("/inquiries/{inquiry_id}")
+async def update_inquiry(
+    inquiry_id: str,
+    body: InquiryUpdateBody,
+    current_user=Depends(get_admin_user),
+    conn=Depends(get_pg),
+):
+    if not ObjectId.is_valid(inquiry_id):
+        return JSONResponse(status_code=404, content={"error": "문의를 찾을 수 없습니다."})
+    upd: dict = {"updated_at": datetime.now(timezone.utc)}
+    if body.status is not None:
+        if body.status not in _INQUIRY_STATUSES:
+            return JSONResponse(status_code=400, content={"error": "상태 값이 올바르지 않습니다."})
+        upd["status"] = body.status
+    if body.memo is not None:
+        if len(body.memo) > 500:
+            return JSONResponse(status_code=400, content={"error": "메모는 500자 이하로 입력해 주세요."})
+        upd["memo"] = body.memo.strip()
+    res = await get_mongo().business_inquiries.update_one({"_id": ObjectId(inquiry_id)}, {"$set": upd})
+    if res.matched_count == 0:
+        return JSONResponse(status_code=404, content={"error": "문의를 찾을 수 없습니다."})
+    try:
+        await _log_admin_action(conn, str(current_user["id"]), "ads_inquiry_update", "business_inquiry", inquiry_id,
+                                {k: v for k, v in upd.items() if k in ("status",)})
+    except Exception:
+        logger.warning("[admin-ads] inquiry audit failed", exc_info=True)
+    logger.info("[admin-ads] inquiry update admin=%s id=%s status=%s", str(current_user["id"])[:8], inquiry_id[-6:], body.status)
+    return {"ok": True, "id": inquiry_id, **{k: v for k, v in upd.items() if k != "updated_at"}}

@@ -23,6 +23,15 @@ from ..database.mongodb import get_mongo
 
 logger = logging.getLogger(__name__)
 
+
+def _filter_cats(values) -> list:
+    """v3.264 — 화이트리스트 필터 (실패해도 저장을 막지 않는다)."""
+    try:
+        from ..constants.categories import filter_categories
+        return filter_categories(values)
+    except Exception:
+        return []
+
 router = APIRouter(prefix="/api/lyrics", tags=["Lyrics Assets"])
 
 TITLE_MAX = 120
@@ -54,6 +63,7 @@ def _serialize(doc: dict) -> dict:
         "mood": doc.get("mood"),
         "source": doc.get("source") or "ai",
         "story": doc.get("story") or None,  # v243
+        "categories": doc.get("categories") or [],  # v3.264
         "created_at": str(doc.get("created_at") or ""),
         "updated_at": str(doc.get("updated_at") or ""),
     }
@@ -63,6 +73,7 @@ async def save_lyrics_asset(
     user_id: str, title: str, content: str,
     genre: str = None, mood: str = None, source: str = "ai",
     story: dict = None,  # v243 — {topic, keywords, perspective, reference} (있는 키만)
+    categories: list = None,  # v3.264 — 작사 LLM 이 고른 느낌 카테고리(화이트리스트 필터)
 ) -> Optional[str]:
     """공용 저장 헬퍼 — generate.py의 save 옵션도 이 함수를 사용. 실패 시 None."""
     title = (title or "").strip()[:TITLE_MAX]
@@ -83,6 +94,8 @@ async def save_lyrics_asset(
             "source": source if source in ("ai", "manual") else "ai",
             # v243 — 이야기(주제/꼭 들어갈 말/시점/추가 요청): 발매 '이야기' 섹션의 서버측 근거
             "story": story or None,
+            # v3.264 — 발매 시 트랙 categories 폴백의 1순위 근거 (services/category_infer.py)
+            "categories": _filter_cats(categories),
             "created_at": now,
             "updated_at": now,
         })

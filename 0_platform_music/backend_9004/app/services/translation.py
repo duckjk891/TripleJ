@@ -24,6 +24,7 @@ from typing import Optional
 import anthropic
 
 from app.config import settings
+from .ai_providers import make_anthropic_client
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +44,7 @@ def _get_anthropic_client_for_translation() -> anthropic.AsyncAnthropic:
     """모듈 로컬 싱글톤. settings.anthropic_api_key 사용."""
     global _translation_anthropic_client
     if _translation_anthropic_client is None:
-        _translation_anthropic_client = anthropic.AsyncAnthropic(
-            api_key=settings.anthropic_api_key,
-        )
+        _translation_anthropic_client = make_anthropic_client()
     return _translation_anthropic_client
 
 

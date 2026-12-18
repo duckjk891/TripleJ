@@ -118,6 +118,44 @@ def _rekognition_client(region: str):
     return boto3.client("rekognition", region_name=region)
 
 
+# v3.283 — Rekognition CompareFaces 이미지 바이트 한도(5MB). 앱 업로드 한도(10MB)와의 차이 구간 사진이
+# ValidationException → 처리 안 된 500 → (CORS 헤더 없는 500 이라) 브라우저 "Network Error" 로 반복 실패했다
+# (10-05 DDui, iPhone Safari 사진 4회). 대조 직전에만 메모리에서 축소한다 — 사진 SHA(인증 기록·생성 게이트)는
+# 호출측이 원본 바이트로 계산하므로 영향 없음. 디스크 저장 없음.
+REKOGNITION_MAX_BYTES = 5 * 1024 * 1024
+_SHRINK_TARGET_BYTES = int(4.5 * 1024 * 1024)
+_SHRINK_MAX_EDGE = 2048
+
+
+def _shrink_for_rekognition(data: bytes, label: str) -> bytes:
+    """5MB 초과 이미지를 긴 변 2048px JPEG 로 축소(실패 시 원본 반환 — 호출측이 400 으로 정리)."""
+    if not data or len(data) <= REKOGNITION_MAX_BYTES:
+        return data
+    try:
+        from PIL import Image, ImageOps
+
+        img = Image.open(io.BytesIO(data))
+        img = ImageOps.exif_transpose(img)  # 휴대폰 사진 회전 정보 반영(얼굴 검출 정확도)
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        edge = max(img.size)
+        if edge > _SHRINK_MAX_EDGE:
+            scale = _SHRINK_MAX_EDGE / float(edge)
+            img = img.resize((max(1, int(img.size[0] * scale)), max(1, int(img.size[1] * scale))), Image.LANCZOS)
+        out = data
+        for q in (88, 78, 68):
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=q, optimize=True)
+            out = buf.getvalue()
+            if len(out) <= _SHRINK_TARGET_BYTES:
+                break
+        logger.info("[face-verify] shrink %s bytes=%d->%d size=%s", label, len(data), len(out), img.size)
+        return out
+    except Exception as e:  # 손상·미지원 형식 — 원본 그대로(아래 ValidationException → 400 안내)
+        logger.warning("[face-verify] shrink %s failed: %s", label, str(e)[:120])
+        return data
+
+
 async def compare_faces(source_bytes: bytes, target_bytes: bytes) -> dict:
     """두 얼굴 이미지 대조 → {match, similarity, mode}.
 
@@ -135,16 +173,19 @@ async def compare_faces(source_bytes: bytes, target_bytes: bytes) -> dict:
 
     def _call():
         client = _rekognition_client(settings.face_compare_region)
+        src = _shrink_for_rekognition(source_bytes, "source")
+        tgt = _shrink_for_rekognition(target_bytes, "target")
         try:
             resp = client.compare_faces(
-                SourceImage={"Bytes": source_bytes},
-                TargetImage={"Bytes": target_bytes},
+                SourceImage={"Bytes": src},
+                TargetImage={"Bytes": tgt},
                 SimilarityThreshold=float(settings.face_match_threshold),
             )
         except Exception as e:
             code = _aws_error_code(e)
             # 얼굴 미검출/이미지 형식 오류 — 사용자 입력 문제라 정리된 400 으로 안내(v136)
-            if code in ("InvalidParameterException", "InvalidImageFormatException", "ImageTooLargeException"):
+            # v3.283: ValidationException(크기 등 입력 제약 — 축소 실패 잔여분)도 500 대신 400 안내
+            if code in ("InvalidParameterException", "InvalidImageFormatException", "ImageTooLargeException", "ValidationException"):
                 logger.info("[face-verify] compare input rejected code=%s", code)
                 raise FaceCompareError("이미지에서 얼굴을 인식할 수 없습니다. 얼굴이 선명한 사진으로 다시 시도해주세요.")
             logger.error("[face-verify] compare failed code=%s err=%s", code, str(e)[:150])
@@ -331,8 +372,40 @@ async def delete_face_data(conn, user_id) -> dict:
 # ---------------------------------------------------------------------------
 
 
+# v3.300 [FaceExempt] 대표 지정 사용자 얼굴 인증 면제(대표 지시 2026-10-07 '오리쟁이').
+# 목록은 Mongo face_verify_exemptions {user_id, reason, granted_by, created_at, revoked_at?} — 코드 하드코딩 없음,
+# revoked_at 을 넣으면 즉시(캐시 60초) 해제. 면제 통과는 매번 로그로 남긴다.
+_EXEMPT_CACHE: dict = {}
+_EXEMPT_TTL_S = 60
+
+
+async def is_face_verify_exempt(user_id_str: str) -> bool:
+    import time as _t
+    uid = str(user_id_str or "")
+    if not uid:
+        return False
+    hit = _EXEMPT_CACHE.get(uid)
+    if hit and hit[1] > _t.time():
+        return hit[0]
+    exempt = False
+    try:
+        from ..database.mongodb import get_mongo
+        doc = await get_mongo().face_verify_exemptions.find_one(
+            {"user_id": uid, "revoked_at": {"$exists": False}}, {"_id": 1},
+        )
+        exempt = bool(doc)
+    except Exception:
+        logger.exception("[FaceExempt] lookup failed user=%s — not exempt", uid[:8])
+        exempt = False
+    _EXEMPT_CACHE[uid] = (exempt, _t.time() + _EXEMPT_TTL_S)
+    return exempt
+
+
 async def is_photo_verified(user_id_str: str, photo_bytes: bytes) -> bool:
     """flag ON 실사화 게이트 — photo SHA256 이 face_photo_verifications 에 있으면 통과."""
+    if await is_face_verify_exempt(user_id_str):
+        logger.warning("[FaceExempt] gate pass (exempt) user=%s photo_sha=%s", str(user_id_str)[:8], photo_sha256(photo_bytes)[:8])
+        return True
     sha = photo_sha256(photo_bytes)
     from ..database import postgres as _pg
 

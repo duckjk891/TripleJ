@@ -39,6 +39,16 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def extraction_enabled() -> bool:
+    """v3.244 — BEATS_EXTRACTION_ENABLED=false 면 신규 박자 추출 전면 중지.
+
+    모든 진입점(async *_with_db 2종 + sync 백그라운드 래퍼 2종)이 이 게이트를
+    지나므로, 호출측(발매 훅·부팅 복구·재추출)이 게이트를 몰라도 안전하게
+    no-op 된다. DB 는 일절 건드리지 않는다(beats_status 그대로).
+    """
+    return bool(getattr(settings, "beats_extraction_enabled", True))
+
+
 def _truncate_error(exc: BaseException, limit: int = 200) -> str:
     return f"{type(exc).__name__}: {str(exc)}"[:limit]
 
@@ -164,6 +174,9 @@ async def _extract_and_persist(
 
 async def detect_beats_for_generation_with_db(generation_id: str, db) -> dict:
     """Loop-local version: uses the passed-in motor db handle."""
+    if not extraction_enabled():  # v3.244
+        logger.info("beat_extraction: disabled by flag — skip gen=%s", generation_id)
+        return {}
     try:
         oid = ObjectId(generation_id)
     except Exception:
@@ -190,6 +203,9 @@ async def detect_beats_for_generation(generation_id: str) -> dict:
 
 async def detect_beats_for_track_with_db(track_id: str, db) -> dict:
     """Loop-local version: uses the passed-in motor db handle."""
+    if not extraction_enabled():  # v3.244
+        logger.info("beat_extraction: disabled by flag — skip track=%s", track_id)
+        return {}
     try:
         oid = ObjectId(track_id)
     except Exception:
@@ -225,6 +241,9 @@ def run_track_beat_extraction_in_background(track_id: str):
     (routes/tracks.py 의 수동 재추출 경로도 asyncio.to_thread 로 이
     래퍼를 태워 같은 슬롯을 쓴다.)
     """
+    if not extraction_enabled():  # v3.244 — 슬롯 점유 전에 차단
+        logger.info("beat_extraction: disabled by flag — skip track=%s", track_id)
+        return
     from .heavy_jobs import heavy_job_slot
 
     with heavy_job_slot("beat_extraction", track_id):
@@ -250,6 +269,9 @@ def run_generation_beat_extraction_in_background(generation_id: str):
     를 완주시킨다. 몸통 전체가 heavy_job_slot 안에서 돌므로 워커 스레드
     (asyncio.to_thread / 복구 데몬 스레드)에서만 호출할 것 — 블로킹 acquire.
     """
+    if not extraction_enabled():  # v3.244 — 슬롯 점유 전에 차단
+        logger.info("beat_extraction: disabled by flag — skip gen=%s", generation_id)
+        return
     from .heavy_jobs import heavy_job_slot
 
     with heavy_job_slot("beat_extraction", f"gen:{generation_id}"):

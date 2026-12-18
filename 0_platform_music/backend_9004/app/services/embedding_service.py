@@ -21,6 +21,7 @@ from typing import List, Optional, Tuple
 from openai import AsyncOpenAI
 
 from ..config import settings
+from .ai_providers import make_openai_client
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ async def embed_text(text: str) -> List[float]:
     snippet = (text or "")[:_MAX_INPUT_CHARS]
     logger.info("[embedding.embed] text_len=%d (truncated_from=%d)", len(snippet), len(text or ""))
 
-    client = AsyncOpenAI(api_key=settings.openai_api_key)
+    client = make_openai_client()
     try:
         resp = await client.embeddings.create(model=settings.embedding_model, input=snippet)
     except Exception as e:

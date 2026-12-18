@@ -5,11 +5,13 @@ Director Fatigue system (StarEcon v158 → v220 전 디렉터 일반화).
 비례한 쿨다운이 시작된다. 쿨다운 중에는 해당 디렉터의 새 생성 지시가
 429 로 게이트된다. 생성 진행 중 대기에는 어떤 과금/게이트도 없다.
 
-디렉터 4종 (v220):
+디렉터 5종 (v220 4종 + v3.214 video):
     composer  — 곡 완성 (suno_generator 완성 훅, 기존 그대로)
     lyricist  — POST /generate/lyrics 성공
     image     — POST /upload/generate-cover 성공 (refine 은 무과금 → 미카운트)
     artist    — 캐릭터 시트 생성 성공 (sync 2종 + async 잡 done, 재생성 포함)
+    video     — POST /tracks/{id}/share-video 신규 생성 성공 (v3.214 ⑨ —
+                캐시 히트는 무과금·무피로: 게이트·카운트 모두 미적용)
 
 사다리 (그날 n개째 완성 → 쿨다운) — 디렉터별 상수 분리(현재 동일 값,
 추후 개별 튜닝 가능):
@@ -24,6 +26,7 @@ Collection: `director_fatigue` (user_id unique, doc 1개에 4 디렉터 동거)
       lyricist_completed_count, lyricist_cooldown_until,   # 나머지는 접두 필드
       image_completed_count, image_cooldown_until,
       artist_completed_count, artist_cooldown_until,
+      video_completed_count, video_cooldown_until,         # v3.214
       updated_at }
 
 director 미지정 = composer — 기존 데이터/호출부(v3.94 프론트·구 앱) 무수정 동작.
@@ -34,6 +37,7 @@ director 미지정 = composer — 기존 데이터/호출부(v3.94 프론트·�
 """
 
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 
 from pymongo import ReturnDocument
@@ -46,8 +50,11 @@ logger = logging.getLogger(__name__)
 # 스킵 1회당 단축 분 (⭐ 또는 광고권 1장 = 30분)
 SKIP_MINUTES = 30
 
-# ── 디렉터 차원 (v220) ──────────────────────────────────────────────────────
-DIRECTORS = ("composer", "lyricist", "image", "artist")
+# v3.236 — ⭐ 일괄 단축(POST /api/fatigue/skip-bulk) 1회 최대 칸 수 = 최대 사다리 12h / 30분.
+MAX_BULK_UNITS = 24
+
+# ── 디렉터 차원 (v220, v3.214 video 추가) ───────────────────────────────────
+DIRECTORS = ("composer", "lyricist", "image", "artist", "video")
 DEFAULT_DIRECTOR = "composer"
 
 # 스킵 1회당 ⭐ 비용 — 디렉터별 차등 (v220 대표 정책).
@@ -56,6 +63,7 @@ DEFAULT_DIRECTOR = "composer"
 #   lyricist: lyrics   5 → ⭐2
 #   image:    cover    5 → ⭐2
 #   artist:   character 10 → ⭐3
+#   video:    share_video 5 → ⭐2 (v3.214 ⑨ — 동일 1/3 규칙)
 # POINT_COSTS["fatigue_skip"](=5) 단일값 의존 제거 — 신규 키 추가 없이
 # 디렉터별 실비용은 GET /api/fatigue/status 의 skip_point_cost 로 노출한다
 # (FE 는 status 값만 표기 — 하드코딩 금지).
@@ -64,6 +72,7 @@ SKIP_POINT_COSTS = {
     "lyricist": 2,
     "image": 2,
     "artist": 3,
+    "video": 2,
 }
 
 # legacy alias (composer) — 구 참조 하위호환용. 신규 코드는 skip_point_cost() 사용.
@@ -82,12 +91,14 @@ LADDER_HOURS_BY_DIRECTOR = {
     "lyricist": {1: 2, 2: 4, 3: 8},
     "image": {1: 2, 2: 4, 3: 8},
     "artist": {1: 2, 2: 4, 3: 8},
+    "video": {1: 2, 2: 4, 3: 8},  # v3.214 ⑨ — 타 디렉터와 동일 사다리
 }
 LADDER_MAX_HOURS_BY_DIRECTOR = {
     "composer": 12,
     "lyricist": 12,
     "image": 12,
     "artist": 12,
+    "video": 12,
 }
 
 _indexes_ready = False
@@ -154,6 +165,14 @@ def _as_utc(dt):
     return dt
 
 
+def _next_kst_midnight(now=None) -> datetime:
+    """v3.365 — 다음 KST 자정(UTC aware). 쿨다운은 자정에 해제되므로 그 이후로 잡히면 안 된다."""
+    now = now or datetime.now(timezone.utc)
+    kst = timezone(timedelta(hours=9))
+    k = now.astimezone(kst)
+    return (k + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+
 def _empty_doc(user_id: str, day: str) -> dict:
     doc = {"user_id": user_id, "day": day}
     for d in DIRECTORS:
@@ -188,8 +207,21 @@ async def _load(user_id: str, db=None) -> dict:
             user_id[:8], doc.get("day"), today,
         )
         return _empty_doc(user_id, today)
+    midnight = _next_kst_midnight()
+    capped = {}
     for d in DIRECTORS:
-        doc[_until_field(d)] = _as_utc(doc.get(_until_field(d)))
+        until = _as_utc(doc.get(_until_field(d)))
+        # v3.365 — 자정 리셋 정책과 일치: 남은 시간·단축 비용이 자정 이후로 계산되지 않게 상한
+        if until and until > midnight:
+            until = midnight
+            capped[_until_field(d)] = midnight
+        doc[_until_field(d)] = until
+    if capped:
+        await mongo.director_fatigue.update_one({"user_id": user_id}, {"$set": capped})
+        logger.info(
+            "[fatigue] cap to midnight user=%s fields=%s until=%s",
+            user_id[:8], sorted(capped), midnight.isoformat(),
+        )
     return doc
 
 
@@ -207,7 +239,7 @@ async def on_generation_completed(user_id: str, db=None, director: str = DEFAULT
         doc = await _load(user_id, db)
         new_count = int(doc.get(_count_field(director), 0) or 0) + 1
         now = datetime.now(timezone.utc)
-        cooldown_until = now + _ladder(new_count, director)
+        cooldown_until = min(now + _ladder(new_count, director), _next_kst_midnight(now))  # v3.365
         await mongo.director_fatigue.update_one(
             {"user_id": user_id},
             {
@@ -279,7 +311,25 @@ def _status_from_doc(doc: dict, director: str) -> dict:
         "skip_point_cost": skip_point_cost(director),
         "skip_minutes": SKIP_MINUTES,
         "ladder": ladder_spec(director),
+        # v3.236 additive — 전부 줄이기 칸 수·총 ⭐ (구 클라이언트는 무시)
+        "skip_units_needed": skip_units_needed(remaining),
+        "skip_total_cost": skip_units_needed(remaining) * skip_point_cost(director),
+        "skip_max_units": MAX_BULK_UNITS,
     }
+
+
+def skip_units_needed(remaining_sec) -> int:
+    """v3.236 — 남은 쿨다운을 전부 없애는 데 필요한 30분 칸 수 = ceil(잔여초/1800), 최대 24.
+
+    잔여 0 이하면 0. 마지막 칸은 30분 미만이어도 1칸(D6 — 현행 정책).
+    """
+    try:
+        sec = int(remaining_sec or 0)
+    except (TypeError, ValueError):
+        return 0
+    if sec <= 0:
+        return 0
+    return min(MAX_BULK_UNITS, int(math.ceil(sec / float(SKIP_MINUTES * 60))))
 
 
 async def get_status_all(user_id: str, db=None) -> dict:
@@ -331,3 +381,47 @@ async def reduce_cooldown(
         updated[until_field].isoformat() if updated.get(until_field) else None,
     )
     return updated
+
+
+async def reduce_cooldown_by(
+    user_id: str, minutes: int, db=None, director: str = DEFAULT_DIRECTOR
+):
+    """v3.236 — reduce_cooldown 과 같은 원자 파이프라인이되 **단축 직전** until 을 함께 반환.
+
+    반환: (before_until, after_until) — 둘 다 UTC aware. 활성 쿨다운이 없으면 None.
+    일괄 단축(skip-bulk)이 실제로 쓰인 칸 수(경합으로 잔여가 줄었을 때 차액 환불)를
+    계산하는 데 쓴다. 기존 reduce_cooldown 은 무변경. 예외는 호출자에게 전파
+    (호출자가 환불 여부를 판단 — 삼키지 않는다).
+    """
+    if not user_id or not minutes or minutes <= 0:
+        return None
+    director = normalize_director(director) or DEFAULT_DIRECTOR
+    until_field = _until_field(director)
+    mongo = _db(db)
+    await _ensure_indexes(db)
+    now = datetime.now(timezone.utc)
+    before = await mongo.director_fatigue.find_one_and_update(
+        {"user_id": user_id, until_field: {"$gt": now}},
+        [{
+            "$set": {
+                until_field: {
+                    "$max": [now, {"$subtract": ["${}".format(until_field), int(minutes) * 60 * 1000]}]
+                },
+                "updated_at": now,
+            }
+        }],
+        return_document=ReturnDocument.BEFORE,
+    )
+    if before is None:
+        logger.info(
+            "[fatigue:%s] reduce_by no-op (no active cooldown) user=%s", director, user_id[:8]
+        )
+        return None
+    before_until = _as_utc(before.get(until_field))
+    after_until = max(now, before_until - timedelta(minutes=int(minutes))) if before_until else now
+    logger.info(
+        "[fatigue:%s] reduce_by user=%s -%dmin before=%s after=%s",
+        director, user_id[:8], int(minutes),
+        before_until.isoformat() if before_until else None, after_until.isoformat(),
+    )
+    return before_until, after_until

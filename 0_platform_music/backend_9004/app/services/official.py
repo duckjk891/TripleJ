@@ -14,7 +14,9 @@ account_status=active)되며, 모든 유저와 양방향 맞팔 관계를 유지
 """
 
 import logging
+import re
 import secrets
+import unicodedata
 import uuid
 
 import bcrypt
@@ -97,14 +99,88 @@ def is_official(user_id) -> bool:
     return bool(_official_id) and str(user_id) == _official_id
 
 
+# ---------------------------------------------------------------------------
+# v3.230b — 닉네임 정규화·예약어 판정 공용 구현(단일 소스).
+#   가입(routes/auth.register·guardian_consent_request)·소셜 가입(routes/oauth._resolve_account)·
+#   닉네임 변경(routes/auth.update_profile)이 모두 이 함수들을 쓴다. 앱 2조 사전 검사도 같은 규칙.
+# ---------------------------------------------------------------------------
+_NICK_WS_RE = re.compile(r"\s+")
+# 보이지 않는 한글 채움·점자 공백 — 카테고리가 Lo/So 라 별도 지정(빈 닉네임 우회 방지)
+NICK_INVISIBLE = frozenset("\u115f\u1160\u3164\uffa0\u2800")
+NICK_REMOVE_CATEGORIES = ("Cc", "Cf")  # 제어·서식(제로폭·BOM·방향 제어 등) — 제거
+# v3.230c — 길이·금지 문자 규칙도 공용(가입·보호자 가입·닉네임 변경 동일, 소셜 가입은 자르기/대체).
+NICKNAME_MIN_LEN = 2
+NICKNAME_MAX_LEN = 15
+NICK_BAD_CATEGORIES = ("Cs", "Co")  # 서로게이트(PG 저장 불가)·사용자 정의 — 거부
+# 예약어 추가 목록(공식 계정명 settings.official_account_nickname 은 별도로 항상 포함).
+NICK_EXTRA_RESERVED = ("탈퇴한사용자", "MAIDOL", "MAIDOL공식", "관리자", "운영자", "admin")
+_NICK_RESERVED_STRIP_RE = re.compile(r"[\s_.\-]+")
+
+
+def clean_nickname(value) -> str:
+    """저장용 정규화: NFC → 공백류 1칸 → Cc·Cf·채움 문자 제거 → 공백 1칸 → trim. 문자열 아니면 ""."""
+    if not isinstance(value, str):
+        return ""
+    v = unicodedata.normalize("NFC", value)
+    v = _NICK_WS_RE.sub(" ", v)
+    v = "".join(
+        ch for ch in v
+        if ch not in NICK_INVISIBLE and unicodedata.category(ch) not in NICK_REMOVE_CATEGORIES
+    )
+    return _NICK_WS_RE.sub(" ", v).strip()
+
+
+def reserved_key(value) -> str:
+    """예약어 비교 키: NFKC → 공백류(\\s)·밑줄(_)·점(.)·하이픈(-) 전부 제거 → casefold."""
+    v = unicodedata.normalize("NFKC", value if isinstance(value, str) else "")
+    return _NICK_RESERVED_STRIP_RE.sub("", v).casefold()
+
+
+_EXTRA_RESERVED_KEYS = frozenset(reserved_key(x) for x in NICK_EXTRA_RESERVED)
+
+
 def is_reserved_nickname(nickname) -> bool:
-    """예약 닉네임(maidol_official) 여부 — 대소문자·앞뒤공백 변형 방어(strip+casefold)."""
+    """예약 닉네임 여부 — clean_nickname 후 reserved_key 가 공식 계정명·추가 목록의 키와 **완전일치**.
+    v3.230b: 구 규칙(trim+casefold)이 못 막던 공백·_·.·-·전각·제로폭 삽입 변형("maidol official" 등)까지 차단.
+    (공식 계정 시드 ensure_official_account 는 이 함수를 거치지 않으므로 영향 없음.)"""
     if not nickname:
         return False
-    return (
-        str(nickname).strip().casefold()
-        == settings.official_account_nickname.strip().casefold()
-    )
+    key = reserved_key(clean_nickname(nickname))
+    if not key:
+        return False
+    return key == reserved_key(settings.official_account_nickname) or key in _EXTRA_RESERVED_KEYS
+
+
+def nickname_rule_reason(v):
+    """clean_nickname 된 값의 규칙 위반 사유 — 통과면 None.
+    판정 순서 empty → chars → length(코드포인트 2~15) → reserved (가입·변경 공통)."""
+    if not v:
+        return "empty"
+    if any(unicodedata.category(ch) in NICK_BAD_CATEGORIES for ch in v):
+        return "chars"
+    if not (NICKNAME_MIN_LEN <= len(v) <= NICKNAME_MAX_LEN):
+        return "length"
+    if is_reserved_nickname(v):
+        return "reserved"
+    return None
+
+
+def social_signup_nickname(raw, fallback: str) -> tuple:
+    """소셜 신규 가입 닉네임 — 가입은 막지 않는다. (저장값, 사유, truncated).
+    clean → 금지 문자면 대체 → 15 코드포인트 초과면 앞 15자로 자르고 끝 공백 제거 → 2자 미만(빈 값 포함)이면
+    대체 → (자른 결과 포함) 예약어면 대체. 사유 ∈ ok|chars|short|reserved. 대체 이름도 15자로 보정."""
+    fb = (fallback or "")[:NICKNAME_MAX_LEN]
+    v = clean_nickname(raw)
+    if any(unicodedata.category(ch) in NICK_BAD_CATEGORIES for ch in v):
+        return fb, "chars", False
+    truncated = len(v) > NICKNAME_MAX_LEN
+    if truncated:
+        v = v[:NICKNAME_MAX_LEN].rstrip()
+    if len(v) < NICKNAME_MIN_LEN:
+        return fb, "short", truncated
+    if is_reserved_nickname(v):
+        return fb, "reserved", truncated
+    return v, "ok", truncated
 
 
 async def ensure_mutual_follow(conn, user_id, provider: str = "local") -> None:

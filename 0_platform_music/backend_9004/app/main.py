@@ -61,7 +61,7 @@ from .database.mongodb import init_mongodb, close_mongodb
 from .database.redis import init_redis, close_redis
 from .database.minio import init_minio
 from .database.elasticsearch import init_elasticsearch, get_es, close_elasticsearch
-from .routes import admin, admin_ads, admin_cs, admin_issues, admin_notices, admin_moderation, admin_points, auth, oauth, tracks, albums, artists, charts, playlists, likes, upload, follows, generate, mv, character, voice_clone, wondera, rewards, business, points, attendance, wishlist, feeds, face_verify, reports, dm, referral, fatigue, issues, _logs, lyrics_assets
+from .routes import admin, admin_ads, admin_items, admin_stats, analytics, admin_feeds, admin_cs, admin_health, admin_issues, admin_notices, admin_moderation, admin_points, auth, oauth, tracks, albums, artists, charts, playlists, likes, upload, follows, generate, mv, character, voice_clone, wondera, rewards, business, points, attendance, wishlist, feeds, face_verify, reports, dm, referral, fatigue, issues, _logs, lyrics_assets, sessions, tutorial_seen
 
 logger = logging.getLogger(__name__)
 
@@ -116,9 +116,61 @@ async def lifespan(app: FastAPI):
         from .database import postgres as _pg
         async with _pg._pool.acquire() as _conn:
             await _conn.execute("ALTER TABLE playlists ADD COLUMN IF NOT EXISTS description TEXT")
+            # v3.345 — 크루 플리 대표곡(비회원 1분 미리 듣기 대상)
+            await _conn.execute("ALTER TABLE playlists ADD COLUMN IF NOT EXISTS representative_track_id TEXT")
+            # v3.352 — 1인 1계정 통합: 통합된 계정(S)의 로그인 연결(외부 연동 세션 account_merge 와 같은 이름, 멱등)
+            await _conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS merged_into UUID")
+            await _conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS merged_at TIMESTAMPTZ")
+            await _conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS merged_email_hash TEXT")
+            await _conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_users_merged_email_hash ON users (merged_email_hash) WHERE merged_email_hash IS NOT NULL"
+            )
+            # v3.352 — 재기동 중 멈춘 계정 통합 이어서 완료(모든 작업 재기동 자동 재개 정책). 모듈 미배포면 건너뜀.
+            try:
+                from .services import account_merge as _am
+                await _am.resume_pending_merges(_conn)
+            except ImportError:
+                pass
+            except Exception as _me:
+                logging.getLogger(__name__).warning("[migration] account_merge resume failed: %s", _me)
         print("[migration] playlists.description ensured")
     except Exception as _e:
         logging.getLogger(__name__).warning("[migration] playlists.description ensure failed: %s", _e)
+
+    # v3.360 [Governance] 창작 기록 추가 전용 보호(트리거) — 저작권 근거 기록 수정·삭제 금지(대표 10-14 승인)
+    try:
+        from .database import postgres as _pg
+        from .services.creation_log_guard import ensure_guard as _ensure_cl_guard
+        async with _pg._pool.acquire() as _conn:
+            await _ensure_cl_guard(_conn)
+        print("[migration] creation_log append-only guard ensured")
+    except Exception as _ge:
+        logging.getLogger(__name__).warning("[migration] creation_log guard failed: %s", _ge)
+
+    # v3.359 [Governance] 로그 보존기간(TTL) — 처리방침 보존기간표 기준값(오류 로그 90일·검색 기록 180일·알림 1년).
+    #   이미 같은 필드 인덱스가 있으면 collMod 로 기한만 붙이고, 없으면 TTL 인덱스를 만든다(멱등).
+    try:
+        from .database.mongodb import get_mongo as _gm
+        _mdb = _gm()
+        for _coll, _field, _days in (
+            ("frontend_errors", "created_at", 90),
+            ("search_logs", "created_at", 180),
+            ("search_clicks", "created_at", 180),
+            ("notifications", "created_at", 365),
+            # v3.360 비로그인 재생 기록(IP 해시) — 대표 "30일"(10-14). 월간 차트가 최대 31일치를 세므로 32일.
+            ("guest_play_logs", "played_at", 32),
+        ):
+            _secs = _days * 86400
+            _idx = await _mdb[_coll].index_information()
+            _same = [n for n, v in _idx.items() if v.get("key") == [(_field, 1)]]
+            if _same:
+                if _idx[_same[0]].get("expireAfterSeconds") != _secs:
+                    await _mdb.command("collMod", _coll, index={"keyPattern": {_field: 1}, "expireAfterSeconds": _secs})
+            else:
+                await _mdb[_coll].create_index([(_field, 1)], expireAfterSeconds=_secs, name=f"{_field}_ttl")
+        print("[migration] log retention TTL ensured")
+    except Exception as _te:
+        logging.getLogger(__name__).warning("[migration] log retention TTL failed: %s", _te)
 
     # Social OAuth — ensure users.provider columns + uniqueness, allow NULL password_hash
     # (소셜 가입 계정은 비밀번호가 없음). 멱등, 공유 DB 안전.
@@ -269,6 +321,9 @@ async def lifespan(app: FastAPI):
             await _conn.execute(
                 "ALTER TABLE guardian_consents ADD COLUMN IF NOT EXISTS consent_type VARCHAR(30) DEFAULT 'signup'"
             )
+            # v3.350 보호자 휴대폰 본인확인(다날) 기록 — 동의(agree)는 확인된 보호자만(외부 연동 세션과 같은 컬럼, 멱등)
+            await _conn.execute("ALTER TABLE guardian_consents ADD COLUMN IF NOT EXISTS guardian_verified_at TIMESTAMPTZ")
+            await _conn.execute("ALTER TABLE guardian_consents ADD COLUMN IF NOT EXISTS guardian_di_hash TEXT")
             await _conn.execute(
                 "CREATE TABLE IF NOT EXISTS face_biometrics ("
                 "user_id UUID PRIMARY KEY, "
@@ -293,6 +348,19 @@ async def lifespan(app: FastAPI):
         _face_startup_check()
     except Exception as _e:
         logging.getLogger(__name__).warning("[face-verify] startup check failed: %s", _e)
+
+    # v3.200 창작 기록 계층(Phase 0) — PG `creation_log` 스키마 (sessions·events
+    # ·lyrics_versions, §5.4 컬럼 + UNIQUE(session_id,seq)). CREATE IF NOT EXISTS 멱등.
+    # ⚠️ append-only 권한 분리(앱 계정 events UPDATE/DELETE 회수, §5.4)는 prod
+    # 운영 변경이라 후속 사이클(사용자 승인 필요) — services/creation_log.py 주석 참조.
+    try:
+        from .database import postgres as _pg
+        from .services.creation_log import ensure_schema as _cl_ensure_schema
+        async with _pg._pool.acquire() as _conn:
+            await _cl_ensure_schema(_conn)
+        print("[migration] creation_log schema ensured")
+    except Exception as _e:
+        logging.getLogger(__name__).error("[migration] creation_log schema ensure failed: %s", _e)
 
     # ConsentSquad — ensure user_consents table (가입/기능 동의 이력 — append 형, idempotent)
     try:
@@ -553,6 +621,23 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[migration] character_jobs stale recovery failed: {e}")
 
+    # v3.286 [CharJobDurable] — 직전 프로세스와 함께 죽은 아티스트 생성(30분 이내)을 자동 재개/즉시 환불.
+    # (위 블록은 30분 초과분만 다룸 — 재기동 직후 '무한 대기' 제거)
+    try:
+        import asyncio as _aio_cj  # 이 시점엔 아래 _asyncio 별칭이 아직 없음
+        from .routes.character import resume_dead_character_jobs
+        _aio_cj.create_task(resume_dead_character_jobs())
+    except Exception as e:
+        print(f"[CharJob] boot resume schedule failed: {e}")
+
+    # v3.287 [GenResume] — 작사·작곡·연주곡·커버·다듬기·영상도 기동 즉시 죽은 작업 자동 재개/정리.
+    # (종전: 첫 생성 요청이 올 때까지 지연 — 그동안 화면은 '생성 중'으로 남았다)
+    try:
+        from .services import gen_jobs as _gj_boot
+        _gj_boot.ensure_boot_sweep()
+    except Exception as e:
+        print(f"[GenJobs] boot resume schedule failed: {e}")
+
     # v44 — Recover stuck beat extractions (running → pending) and re-trigger
     # v206: lifespan 은 pending 목록 조회까지만. 처리는 단일 데몬 스레드가
     # 순차로 sync 래퍼들을 호출한다 (_run_beat_recovery 참조).
@@ -638,6 +723,7 @@ async def lifespan(app: FastAPI):
                 """INSERT INTO follows (follower_id, followee_id)
                    SELECT u.id, $1::uuid FROM users u
                    WHERE u.id <> $1::uuid
+                     AND COALESCE(u.account_status, 'active') <> 'withdrawn'  -- v3.305: 탈퇴 계정 재연결 금지
                      AND NOT EXISTS (
                          SELECT 1 FROM follows f
                          WHERE f.follower_id = u.id AND f.followee_id = $1::uuid
@@ -648,6 +734,7 @@ async def lifespan(app: FastAPI):
                 """INSERT INTO follows (follower_id, followee_id)
                    SELECT $1::uuid, u.id FROM users u
                    WHERE u.id <> $1::uuid
+                     AND COALESCE(u.account_status, 'active') <> 'withdrawn'  -- v3.305: 탈퇴 계정 재연결 금지
                      AND NOT EXISTS (
                          SELECT 1 FROM follows f
                          WHERE f.follower_id = $1::uuid AND f.followee_id = u.id
@@ -678,6 +765,34 @@ async def lifespan(app: FastAPI):
     from .services.voice_clone_service import poll_inflight_clones_loop
     voice_clone_poll_task = _asyncio.create_task(poll_inflight_clones_loop(30))
 
+    # v3.282 CS 전용 AI 워커 — 공식 계정 DM 미처리 문의 재처리 스윕(재시작 내성). 실시간 처리는
+    # dm.py post_message 훅(cs_worker.schedule_from_dm). 모드 off 면 루프는 매 주기 no-op.
+    cs_worker_task = None
+    try:
+        from .services.cs_worker import sweep_loop as _cs_sweep_loop
+        cs_worker_task = _asyncio.create_task(
+            _cs_sweep_loop(int(getattr(settings, "cs_worker_sweep_interval_sec", 60) or 60))
+        )
+    except Exception as _e:
+        logging.getLogger(__name__).error("[CSWorker] sweep start failed: %s", _e)
+
+    # age1 곡·앨범 연령 등급 스위퍼 — 분류(AGE_RATING_CLASSIFY_FROM 이후)·19 차단 불일치 정리.
+    # 발매·수정 훅은 age_rating.kick() 으로 깨우기만 한다. 스위치가 모두 꺼져 있으면 주기마다 빈 조회 1~2회.
+    age_rating_task = None
+    try:
+        from .services.age_rating import sweep_loop as _age_sweep_loop
+        age_rating_task = _asyncio.create_task(_age_sweep_loop(300))
+    except Exception as _e:
+        logging.getLogger(__name__).error("[age] sweep start failed: %s", _e)
+
+    # 푸시 감시(대표 11-24) — 새 곡·낙서장·별 제작소·생성 완료. env PUSH_WATCH_KINDS 로 끄기.
+    push_watch_task = None
+    try:
+        from .services.push_watcher import watch_loop as _push_watch_loop
+        push_watch_task = _asyncio.create_task(_push_watch_loop(30))
+    except Exception as _e:
+        logging.getLogger(__name__).error("[PushWatch] start failed: %s", _e)
+
     yield
 
     # Shutdown
@@ -685,6 +800,12 @@ async def lifespan(app: FastAPI):
     asset_cleanup_task.cancel()
     dm_listener_task.cancel()
     voice_clone_poll_task.cancel()
+    if cs_worker_task is not None:
+        cs_worker_task.cancel()
+    if age_rating_task is not None:
+        age_rating_task.cancel()
+    if push_watch_task is not None:
+        push_watch_task.cancel()
     await close_postgres()
     await close_mongodb()
     await close_redis()
@@ -736,6 +857,7 @@ app.include_router(likes.router)
 app.include_router(upload.router)
 app.include_router(follows.router)
 app.include_router(generate.router)
+app.include_router(sessions.router)  # v3.200 창작 기록 계층 (Phase 0)
 app.include_router(lyrics_assets.router)  # v229 (B-2) 가사 자산화
 app.include_router(mv.router)
 app.include_router(character.router)
@@ -747,20 +869,52 @@ app.include_router(wishlist.router)
 app.include_router(points.router)
 app.include_router(fatigue.router)
 app.include_router(attendance.router)
+app.include_router(tutorial_seen.router)
 app.include_router(feeds.router)
 app.include_router(face_verify.router)
 app.include_router(reports.router)
 app.include_router(dm.router)
 app.include_router(referral.router)
+app.include_router(referral.public_router)  # v3.198 루트 GET /invite/{code} — 카톡/브라우저 HTML 랜딩(OG 카드)
 app.include_router(admin_moderation.router)
 app.include_router(admin_cs.router)
 app.include_router(admin_points.router)
+app.include_router(admin_health.router)  # v3.217 [HealthCheck] 외부 API 헬스체크
 app.include_router(admin_ads.router)
+app.include_router(admin_items.router)
+app.include_router(admin_stats.router)
+app.include_router(analytics.router)
+app.include_router(admin_feeds.router)
 app.include_router(admin_issues.router)
 app.include_router(admin_notices.router)
 app.include_router(issues.router)
 from .routes import notifications as _notifications  # v192 인앱 알림
 app.include_router(_notifications.router)
+from .routes import reference_link as _reference_link  # v3.276 유튜브 링크 참조(메타데이터 전용)
+app.include_router(_reference_link.router)
+from .routes import reputation as _reputation  # v3.297 배지·피드백 온도
+app.include_router(_reputation.router)
+from .routes import app_version as _app_version  # v3.324 앱 업데이트 안내(필수·선택)
+app.include_router(_app_version.router)
+from .routes import push as _push  # v3.298 웹 푸시 구독
+app.include_router(_push.router)
+from .routes import apple_auth as _apple_auth  # [SIWA] iOS 애플 로그인·탈퇴 시 토큰 해지
+app.include_router(_apple_auth.router)
+from .routes import google_native as _google_native  # v3.385 안드로이드 구글 로그인(시스템 계정창)
+app.include_router(_google_native.router)
+from .routes import missions as _missions  # v3.293 주간 미션(내 아티스트 창작 ⭐ 보상)
+app.include_router(_missions.router)
+from .routes import star_station as _star_station  # v3.388 별 충전소(2시간마다 ⭐)
+app.include_router(_star_station.router)
+from .routes import carol_event as _carol_event  # 캐롤 크루 이벤트(대표 11-24)
+app.include_router(_carol_event.router)
+app.include_router(_carol_event.admin_router)
+from .routes import admin_age_rating as _admin_age_rating  # age1 곡·앨범 연령 등급(관리자 조회·수동 수정)
+app.include_router(_admin_age_rating.router)
+from .routes import story_song as _story_song  # v3.410 낙서·사진 → 노래('내 마음 들여다보기')
+app.include_router(_story_song.router)
+from .routes import release_requests as _release_requests  # v3.474 낙서장 발매 전 곡 발매 요청(대표 12-14)
+app.include_router(_release_requests.router)
 app.include_router(_logs.router, prefix="/api/_logs", tags=["_logs"])
 
 
@@ -856,3 +1010,18 @@ async def ready():
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"error": "서버 내부 오류가 발생했습니다."})
+
+
+# --- Admin Web --------------------------------------------------------------
+# 정적 관리자 SPA — https://api.maidol.ai.kr/admin (HashRouter, 소스는 admin_web/)
+from fastapi.staticfiles import StaticFiles as _AdminStaticFiles
+
+_admin_static_dir = os.path.join(os.path.dirname(__file__), 'admin_static')
+if os.path.isdir(_admin_static_dir):
+    app.mount('/admin', _AdminStaticFiles(directory=_admin_static_dir, html=True), name='admin_web')
+
+# --- Public Static (v3.198) --------------------------------------------------
+# 공개 정적 파일 — OG 이미지 등. https://api.maidol.ai.kr/static/og/invite_og.png (1200×630)
+_public_static_dir = os.path.join(os.path.dirname(__file__), 'static')
+if os.path.isdir(_public_static_dir):
+    app.mount('/static', _AdminStaticFiles(directory=_public_static_dir), name='static')

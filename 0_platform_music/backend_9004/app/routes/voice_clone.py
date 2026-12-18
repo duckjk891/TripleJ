@@ -22,14 +22,16 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..auth import get_current_user
 from ..config import settings
 from ..database.minio import get_minio
+from ..database.mongodb import get_mongo
 from ..services import voice_clone_service as svc
 from ..services.audio_normalize import normalize_audio_bytes
 from ..services.points_service import POINT_COSTS, spend_points
+from ..services import kids_policy  # v3.232 F5 — 어린이 목소리 복제 차단(킬 스위치 OFF 면 no-op)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,28 @@ ALLOWED_AUDIO_CT = {
 }
 MAX_AUDIO_SIZE = 50 * 1024 * 1024  # 50MB
 ALLOWED_STYLE_MODES = {"sing", "speak", "rap"}
+
+# v3.281 — 클론 학습 구간 최소 길이(초). 실데이터(10-04) 클론 18건 중 16건이 5~24초 구간이라
+# 유사도가 낮았다(Suno 권장 1분 이상). 구간이 이보다 짧으면 ⭐ 차감 전에 400 으로 거절한다.
+MIN_VOCAL_SEGMENT_S = 30.0
+_SEGMENT_TOO_SHORT_MSG = (
+    "목소리 구간이 너무 짧아요. 최소 {min}초 이상 지정해주세요 (지금 약 {cur}초). "
+    "반주 없이 노래로 1분 이상 녹음하면 더 닮은 목소리가 돼요."
+)
+
+
+def _check_segment_length(user_id: str, start_s: float, end_s: float, stage: str) -> None:
+    """v3.281 — (end-start) < MIN_VOCAL_SEGMENT_S 면 400 (기존 HTTPException detail 형식)."""
+    seg = float(end_s) - float(start_s)
+    if seg < MIN_VOCAL_SEGMENT_S:
+        logger.info(
+            "[voice_clone] segment too short user=%s stage=%s start=%.1f end=%.1f seg=%.1f min=%.0f -> 400",
+            user_id, stage, float(start_s), float(end_s), seg, MIN_VOCAL_SEGMENT_S,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=_SEGMENT_TOO_SHORT_MSG.format(min=int(MIN_VOCAL_SEGMENT_S), cur=max(0, int(seg))),
+        )
 
 
 # ── Response models ─────────────────────────────────────────────────────────
@@ -144,26 +168,133 @@ async def _save_audio_to_minio(
 # ── routes ──────────────────────────────────────────────────────────────────
 
 
+async def _resolve_link_artist(user_id: str, artist_character_id: Optional[str]) -> Optional[str]:
+    """v3.289 — 자동 연결 대상 cid 검증: 본인 소유 아티스트만. 무효/미전달은 None(연결 생략)."""
+    cid = (artist_character_id or "").strip().lower()
+    if not cid:
+        return None
+    try:
+        found = await get_mongo().characters.find_one(
+            {"user_id": user_id, "character_id": cid}, {"_id": 1},
+        )
+    except Exception:
+        logger.exception("[VoiceLink] link artist lookup failed user=%s cid=%s", user_id[:8], cid)
+        return None
+    if not found:
+        logger.warning("[VoiceLink] link artist not found/owned user=%s cid=%s — 연결 생략", user_id[:8], cid)
+        return None
+    logger.info("[VoiceLink] create with auto-link target user=%s cid=%s", user_id[:8], cid)
+    return cid
+
+
 @router.post("/create", response_model=CreateResponse)
 async def create(
-    source_file: UploadFile = File(...),
+    source_file: UploadFile = File(None),
+    sample_object_name: str = Form(None),
     voice_name: str = Form(...),
     description: str = Form(""),
     vocal_start_s: float = Form(...),
     vocal_end_s: float = Form(...),
     language: str = Form("ko"),
     style_mode: str = Form("sing"),
+    artist_character_id: str = Form(None),
     current_user=Depends(get_current_user),
 ):
-    """소스 음성 업로드 → /create → /voice/validate 호출."""
+    """소스 음성 업로드 → /create → /voice/validate 호출.
+
+    v3.289 — artist_character_id(선택): 아티스트 화면에서 시작한 학습이면 ready 시 서버가
+    그 아티스트에 자동 연결한다(본인 소유 아티스트만 — 아니면 무시하고 학습은 진행).
+
+    v3.263 — sample_object_name(보관함 샘플 경로)을 주면 파일 업로드 없이
+    기존 정규화 mp3 로 재학습한다(source_file 과 둘 중 하나는 필수).
+    """
+    # v3.232 F5 — 어린이 내 목소리 기능 차단(list·get·delete·audio 는 허용). ⭐ 차감·업로드 전. OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "voice_clone")
+    if _kids_block is not None:
+        return _kids_block
     user_id = str(current_user["id"])
     voice_name = (voice_name or "").strip()
     if not voice_name:
         raise HTTPException(status_code=400, detail="voice_name 은 필수입니다.")
     if vocal_end_s <= vocal_start_s:
         raise HTTPException(status_code=400, detail="vocal_end_s 는 vocal_start_s 보다 커야 합니다.")
+    # v3.281 — 요청 구간 최소 30초 (업로드·정규화·⭐ 차감 전)
+    _check_segment_length(user_id, vocal_start_s, vocal_end_s, "request")
     if style_mode not in ALLOWED_STYLE_MODES:
         raise HTTPException(status_code=400, detail=f"style_mode 는 {sorted(ALLOWED_STYLE_MODES)} 중 하나여야 합니다.")
+
+    # v3.289 — 자동 연결 대상 아티스트 검증(⭐ 차감 전). 무효면 연결만 생략.
+    link_cid = await _resolve_link_artist(user_id, artist_character_id)
+
+    # v3.263 — 보관함 재학습: 샘플 경로만 검증하고 업로드/정규화 전 과정을 건너뛴다.
+    import uuid as _uuid
+    use_sample = bool((sample_object_name or "").strip())
+    if use_sample:
+        sample = await svc.get_voice_sample(user_id, sample_object_name.strip())
+        if not sample:
+            raise HTTPException(
+                status_code=404,
+                detail="보관함에서 샘플을 찾을 수 없습니다. 파일을 다시 업로드해주세요.",
+            )
+        object_name = sample["object_name"]
+        duration_s = float(sample.get("duration_s") or 0.0)
+        # duration 을 아는 샘플만 자동 클리핑(레거시 0.0 은 구간 그대로 통과).
+        if duration_s > 0:
+            if vocal_start_s < 0 or vocal_start_s >= duration_s:
+                vocal_start_s = 0.0
+            if vocal_end_s > duration_s:
+                vocal_end_s = duration_s
+            if vocal_end_s <= vocal_start_s:
+                vocal_start_s = 0.0
+                vocal_end_s = duration_s
+            # v3.281 — 클리핑 후 실효 구간도 최소 30초 (⭐ 차감 전)
+            _check_segment_length(user_id, vocal_start_s, vocal_end_s, "sample_clipped")
+        logger.info(
+            "[voice_clone] create from sample user=%s object=%s dur=%.1fs",
+            user_id, object_name, duration_s,
+        )
+        clone_cost = POINT_COSTS["voice_clone"]
+        point_ref = _uuid.uuid4().hex
+        if not await spend_points(user_id, "voice_clone", clone_cost, point_ref):
+            logger.info("[star-econ] voice_clone denied (insufficient) user=%s", user_id[:8])
+            return JSONResponse(
+                status_code=402,
+                content={"error": "포인트가 부족합니다 (필요: {})".format(clone_cost)},
+            )
+        logger.info(
+            "[star-econ] voice_clone spend user=%s -%d ref=%s (create-from-sample)",
+            user_id[:8], clone_cost, point_ref,
+        )
+        try:
+            result = await svc.create_voice_clone(
+                user_id=user_id,
+                voice_name=voice_name,
+                description=description or "",
+                source_object_name=object_name,
+                vocal_start_s=vocal_start_s,
+                vocal_end_s=vocal_end_s,
+                language=language,
+                style_mode=style_mode,
+                point_ref=point_ref,
+                point_cost=clone_cost,
+                link_character_id=link_cid,
+            )
+        except ValueError as e:
+            await svc.refund_clone_points_by_ref(user_id, point_ref, clone_cost)
+            logger.warning("[voice_clone] create-from-sample ValueError user=%s err=%s (refund claimed)", user_id, e)
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception:
+            await svc.refund_clone_points_by_ref(user_id, point_ref, clone_cost)
+            logger.exception("[voice_clone] create-from-sample failed user=%s ref=%s (refund claimed)", user_id, point_ref)
+            raise HTTPException(status_code=500, detail="voice clone 생성 실패")
+        return CreateResponse(
+            clone_id=result["clone_id"],
+            validate_task_id=result["validate_task_id"],
+            status="validating",
+        )
+
+    if source_file is None:
+        raise HTTPException(status_code=400, detail="source_file 또는 sample_object_name 중 하나는 필수입니다.")
 
     # MinIO 업로드는 clone_id 가 필요 → 먼저 임시 path 로 업로드 후 rename 대신
     # service 에서 clone_id 생성 후 다시 업로드 시키지 말고,
@@ -171,7 +302,6 @@ async def create(
     # 다음 순서로 진행: (1) Mongo doc 만들기는 service 가 하므로, source 를
     # user_id+filename 기반 임시 path 로 저장 후 service 호출. service 가 doc
     # insert 하면서 그 object_name 을 doc 에 기록.
-    import uuid as _uuid
     tmp_id = _uuid.uuid4().hex
     ext = _validate_audio_upload(source_file)
     contents = await source_file.read()
@@ -188,7 +318,7 @@ async def create(
         logger.warning("[voice_clone] normalize ValueError user=%s err=%s", user_id, e)
         raise HTTPException(
             status_code=422,
-            detail="오디오가 너무 짧거나 형식이 잘못되었습니다. 15초 이상의 명확한 보컬 음원을 업로드해주세요.",
+            detail="오디오가 너무 짧거나 형식이 잘못되었습니다. 30초 이상의 명확한 보컬 음원을 업로드해주세요.",
         )
     duration_s = float(norm_meta.get("duration_s") or 0.0)
     sample_rate = int(norm_meta.get("in_sample_rate") or 0)
@@ -199,7 +329,7 @@ async def create(
         )
         raise HTTPException(
             status_code=422,
-            detail="오디오가 너무 짧거나 형식이 잘못되었습니다. 15초 이상의 명확한 보컬 음원을 업로드해주세요.",
+            detail="오디오가 너무 짧거나 형식이 잘못되었습니다. 30초 이상의 명확한 보컬 음원을 업로드해주세요.",
         )
     logger.info(
         "[voice_clone] normalize OK in_ext=%s -> %d bytes duration=%.1fs",
@@ -223,6 +353,8 @@ async def create(
         # 클리핑 결과 역전 → 전체 구간으로 보정
         vocal_start_s = 0.0
         vocal_end_s = duration_s
+    # v3.281 — 클리핑 후 실효 구간(=실제 음원 길이 반영)도 최소 30초. ⭐ 차감 전이라 환불 이슈 없음.
+    _check_segment_length(user_id, vocal_start_s, vocal_end_s, "upload_clipped")
 
     # B-9(대표 확정 ⭐5) — 로컬 검증/정규화 통과 후·Suno validate 시작 전 선차감.
     # 기존 compose 패턴(generate.py:504) 동일: uuid ref + spend_points, 부족 시 402
@@ -256,6 +388,12 @@ async def create(
             user_id, tmp_id, object_name, len(norm_bytes), ext, len(contents),
         )
 
+        # v3.263 — 샘플 보관함 등록 (best-effort): 이후 재학습 시 재업로드 불필요.
+        await svc.register_voice_sample(
+            user_id, object_name, voice_name,
+            duration_s=duration_s, size_bytes=len(norm_bytes),
+        )
+
         result = await svc.create_voice_clone(
             user_id=user_id,
             voice_name=voice_name,
@@ -267,6 +405,7 @@ async def create(
             style_mode=style_mode,
             point_ref=point_ref,
             point_cost=clone_cost,
+            link_character_id=link_cid,
         )
     except ValueError as e:
         # 차감 후 실패 — doc 삽입 후 실패는 _set_status(failed)가 이미 원자 환불,
@@ -297,6 +436,10 @@ async def verify(
     current_user=Depends(get_current_user),
 ):
     """v76.7: singer_skill_level 은 sunoapi 스펙대로 string enum."""
+    # v3.232 F5 — 어린이 내 목소리 기능 차단(list·get·delete·audio 는 허용). ⭐ 차감·업로드 전. OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "voice_clone")
+    if _kids_block is not None:
+        return _kids_block
     user_id = str(current_user["id"])
     doc = await svc.get_voice_clone(user_id, clone_id)
     if not doc:
@@ -365,6 +508,54 @@ async def list_clones(current_user=Depends(get_current_user)):
     return ListResponse(clones=clones)
 
 
+@router.get("/samples")
+async def list_samples(current_user=Depends(get_current_user)):
+    """v3.263 — 샘플 보관함: 이전에 업로드한 원음(정규화 mp3) 목록.
+
+    클론 삭제·만료와 무관하게 S3 에 실존하는 샘플만 반환. 재학습 시
+    /create 에 sample_object_name 으로 넘기면 파일 재업로드가 필요 없다.
+    (경로 매칭 주의: /{clone_id} 라우트보다 반드시 앞에 선언.)
+    """
+    user_id = str(current_user["id"])
+    samples = await svc.list_voice_samples(user_id)
+    return {"samples": samples}
+
+
+class SampleLabelBody(BaseModel):
+    object_name: str = Field(..., min_length=1, max_length=300)
+    label: str = Field("", max_length=60)
+
+
+@router.patch("/samples/label")
+async def rename_sample(body: SampleLabelBody, current_user=Depends(get_current_user)):
+    """v3.423 (지유님 의견·대표 10-30) — 보관함 샘플 이름 붙이기/고치기. 빈 label = 원래 이름으로.
+    (경로 매칭 주의: /{clone_id} 라우트보다 앞에 선언.)"""
+    user_id = str(current_user["id"])
+    logger.info("[voice_sample] rename request user=%s label_len=%d", user_id[:8], len(body.label or ""))
+    res = await svc.rename_voice_sample(user_id, body.object_name.strip(), body.label or "")
+    if not res:
+        raise HTTPException(status_code=404, detail="샘플을 찾을 수 없어요.")
+    return res
+
+
+class SampleDeleteBody(BaseModel):
+    object_name: str = Field(..., min_length=1, max_length=300)
+
+
+@router.post("/samples/delete")
+async def delete_sample(body: SampleDeleteBody, current_user=Depends(get_current_user)):
+    """v3.427 (지유님 의견·대표 11-05) — 보관함 샘플 삭제. 이미 만든 목소리는 그대로 남는다."""
+    user_id = str(current_user["id"])
+    res = await svc.delete_voice_sample(user_id, body.object_name.strip())
+    if res == "not_found":
+        raise HTTPException(status_code=404, detail="샘플을 찾을 수 없어요.")
+    if res == "in_use":
+        raise HTTPException(status_code=409, detail="이 샘플로 목소리를 학습하는 중이에요. 학습이 끝난 뒤 지워 주세요.")
+    if res != "deleted":
+        raise HTTPException(status_code=500, detail="샘플을 지우지 못했어요. 잠시 후 다시 시도해 주세요.")
+    return {"deleted": True}
+
+
 @router.get("/{clone_id}")
 async def get_clone(clone_id: str, current_user=Depends(get_current_user)):
     """v76.2: status 가 진행중(validating/generating)이면 sunoapi 폴링 한번 같이 수행.
@@ -403,6 +594,10 @@ async def delete_clone(clone_id: str, current_user=Depends(get_current_user)):
 
 @router.post("/{clone_id}/regenerate-phrase", response_model=RegenerateResponse)
 async def regenerate_phrase(clone_id: str, current_user=Depends(get_current_user)):
+    # v3.232 F5 — 어린이 내 목소리 기능 차단(list·get·delete·audio 는 허용). ⭐ 차감·업로드 전. OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "voice_clone")
+    if _kids_block is not None:
+        return _kids_block
     user_id = str(current_user["id"])
     doc = await svc.get_voice_clone(user_id, clone_id)
     if not doc:
@@ -424,6 +619,10 @@ async def check_availability(current_user=Depends(get_current_user)):
     body 없음. 반환: {checked, available:[clone_id], expired:[{clone_id,voice_name}], errors}.
     일시 오류(네트워크/API)는 errors 카운트로만 집계하고 삭제하지 않음.
     """
+    # v3.232 F5 — 어린이 내 목소리 기능 차단(list·get·delete·audio 는 허용). ⭐ 차감·업로드 전. OFF 면 DB 0회.
+    _kids_block = await kids_policy.kids_guard(current_user["id"], "voice_clone")
+    if _kids_block is not None:
+        return _kids_block
     user_id = str(current_user["id"])
     logger.info("[voice_clone] check-availability user=%s", user_id)
     try:
@@ -451,6 +650,60 @@ async def cleanup_expired(current_user=Depends(get_current_user)):
             status_code=500,
             content={"error": "삭제된 목소리 정리 중 오류가 발생했습니다."},
         )
+
+
+# ── v3.217 [VoiceFix]: 짧은 토큰 302 리다이렉트 (Inst inst-audio 선례 이식) ──
+
+
+@router.get("/audio/{clone_id}/{kind}/{token}")
+async def audio_redirect(clone_id: str, kind: str, token: str):
+    """sunoapi.org 게이트웨이 fetch 용 짧은 URL — 토큰 검증 후 presigned 302.
+
+    무인증(게이트웨이 fetch) — 대신 clone·kind 별 난수 토큰 + 발급 후 24h 유효로 보호.
+    게이트웨이가 긴 presigned URL(IAM 세션 토큰)을 거부해 도입
+    (tracks.py inst-audio v3.214 실증 패턴 — [voice_clone:{id}] 추적자 유지).
+    kind ∈ {source, verify}. 토큰 불일치·kind 오류·오브젝트 부재 = 404 (PLAN v3.217 ⑤).
+    """
+    import hmac as _hmac
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+    from bson import ObjectId as _ObjectId
+    from fastapi.responses import RedirectResponse as _Redirect
+
+    from ..database.mongodb import get_mongo as _get_mongo
+
+    if kind not in ("source", "verify"):
+        return JSONResponse(status_code=404, content={"error": "not found"})
+    mongo = _get_mongo()
+    try:
+        doc = await mongo[svc.VOICE_CLONES_COLLECTION].find_one({"_id": _ObjectId(clone_id)})
+    except Exception:
+        doc = None
+    if not doc:
+        return JSONResponse(status_code=404, content={"error": "not found"})
+    saved = doc.get(f"audio_token_{kind}") or ""
+    if not saved or not _hmac.compare_digest(str(saved), str(token)):
+        logger.warning("[voice_clone:%s] audio redirect token mismatch kind=%s", clone_id, kind)
+        return JSONResponse(status_code=404, content={"error": "not found"})
+    issued = doc.get(f"audio_token_{kind}_issued_at")
+    if issued is not None and isinstance(issued, _dt):
+        _now = _dt.utcnow() if issued.tzinfo is None else _dt.now(_tz.utc)
+        if _now - issued > _td(hours=svc.PRESIGN_HOURS):
+            logger.warning("[voice_clone:%s] audio redirect token expired kind=%s", clone_id, kind)
+            return JSONResponse(status_code=410, content={"error": "expired"})
+    object_name = doc.get("source_object_name" if kind == "source" else "verify_object_name")
+    if not object_name:
+        logger.warning("[voice_clone:%s] audio redirect no object kind=%s", clone_id, kind)
+        return JSONResponse(status_code=404, content={"error": "audio not found"})
+    try:
+        url = svc._presign(object_name)
+    except Exception:
+        logger.exception("[voice_clone:%s] audio redirect presign failed kind=%s", clone_id, kind)
+        url = None
+    if not url:
+        return JSONResponse(status_code=502, content={"error": "presign failed"})
+    logger.info("[voice_clone:%s] audio redirect ok kind=%s", clone_id, kind)
+    return _Redirect(url, status_code=302)
 
 
 # ── Callback receivers (no auth — Suno calls these) ─────────────────────────
