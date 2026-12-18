@@ -88,6 +88,8 @@ import MyReportsScreen from './screens/MyReportsScreen';
 import CreationReportScreen from './screens/CreationReportScreen'; // v3.359 창작 기록 보기
 import BlockedUsersScreen from './screens/BlockedUsersScreen'; // v3.294 [Block]
 import StarHistoryScreen from './screens/StarHistoryScreen'; // v3.230 A7-3
+import StarChargeScreen from './screens/StarChargeScreen'; // ★(영상 단위) 충전 — 인앱결제(12-18, 시험용 진입)
+import StarIapResumer from './components/StarIapResumer'; // ★ 결제 미완료 건 다시 처리
 import { useRewardNotice } from './hooks/useRewardNotice'; // v3.230 A7-2
 import { useUiStore } from './stores/uiStore';
 import { usePlayerStore } from './stores/playerStore';
@@ -257,6 +259,8 @@ export type RootStackParamList = {
   BlockedUsers: undefined;
   // v3.230 A7-3(D8): 스타(⭐) 적립·사용 내역
   StarHistory: undefined;
+  // ★(영상 단위) 충전 — 인앱결제. 마이룸 ⑧ 생기기 전 설정 시험 행에서 진입
+  StarCharge: undefined;
   // prefill — 입력창 프리필(자동 전송 X). v3.247 클럽 삭제 요청 초안이 사용.
   // v3.285: CS 오류신고 프리필(v3.95)은 폐지 — 오류 신고는 설정 IssueReportModal → POST /api/issues 전용 접수
   DmChat: { conversation: any; prefill?: string };
@@ -1284,6 +1288,7 @@ export default function App() {
             <RootStack.Screen name="CreationReport" component={CreationReportScreen} />
             <RootStack.Screen name="BlockedUsers" component={BlockedUsersScreen} options={({ navigation }) => stackHeader(navigation, '차단한 사용자')} />
             <RootStack.Screen name="StarHistory" component={StarHistoryScreen} options={({ navigation }) => stackHeader(navigation, '스타 내역')} />
+            <RootStack.Screen name="StarCharge" component={StarChargeScreen} options={({ navigation }) => stackHeader(navigation, '★ 충전')} />
             <RootStack.Screen name="DmChat" component={DmChatScreen} />
             {/* v3.252: 크루 채팅 — DmChat 관행(자체 헤더·키보드 처리, 탭바 없음 풀스크린) */}
             <RootStack.Screen name="ClubChat" component={ClubChatScreen} />
@@ -1363,6 +1368,7 @@ export default function App() {
           <VoiceConsentHost />
           <PhotoConsentHost />
           <LoginModalHost />
+          <StarIapResumer />
           <AppDialogHost />
           {/* v3.232 K4: 어린이 계정 온라인 안전 안내 1회 트리거(렌더 없음) */}
           <KidsSafetyNotice />

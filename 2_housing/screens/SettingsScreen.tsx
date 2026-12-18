@@ -48,6 +48,7 @@ import { AppText, seedColor } from '../components/ui';
 import { useIsChild, useBirthDateLocked, isChildNow, KIDS_TEXT } from '../utils/kidsMode';
 import { showKidsSafetyNotice } from '../components/kids/KidsSafetyNotice';
 import { openPolicyPage } from '../utils/policyLinks';
+import { starIapTestEnabled } from '../constants/starIap';
 
 // v3.92(A-18): 인구통계 선택지 — MAIDOL backend user.py GENDERS/REGIONS 계약값 그대로
 const GENDER_OPTIONS: Array<{ value: 'male' | 'female' | 'other' | null; label: string }> = [
@@ -625,6 +626,19 @@ export default function SettingsScreen({ navigation, route }: any) {
             }}
           >
             <AppText style={styles.settingLabel}>{KIDS_TEXT.safetyRowLabel}</AppText>
+            <AppText style={styles.settingArrow}>{'>'}</AppText>
+          </TouchableOpacity>
+        )}
+        {/* ★(영상 단위) 충전 — 인앱결제 시험용 진입(마이룸 ⑧ 생기기 전, 개발·관리자·시험 빌드만) */}
+        {starIapTestEnabled(user as any) && (
+          <TouchableOpacity
+            style={styles.settingRow}
+            onPress={() => {
+              console.info('[StarCharge] 설정 시험 행 탭');
+              navigation.navigate('StarCharge' as never);
+            }}
+          >
+            <AppText style={styles.settingLabel}>★ 충전 (시험)</AppText>
             <AppText style={styles.settingArrow}>{'>'}</AppText>
           </TouchableOpacity>
         )}

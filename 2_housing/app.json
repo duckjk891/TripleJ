@@ -130,6 +130,7 @@
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
+      "expo-iap",
       [
         "react-native-google-mobile-ads",
         {
