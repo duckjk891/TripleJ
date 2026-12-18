@@ -915,6 +915,9 @@ from .routes import story_song as _story_song  # v3.410 낙서·사진 → 노�
 app.include_router(_story_song.router)
 from .routes import release_requests as _release_requests  # v3.474 낙서장 발매 전 곡 발매 요청(대표 12-14)
 app.include_router(_release_requests.router)
+from .routes import stars as _stars  # ★(영상 단위) 인앱결제 — 충전·잔액·내역·환불 회수(대표 12-18)
+app.include_router(_stars.router)
+app.include_router(_stars.admin_router)
 app.include_router(_logs.router, prefix="/api/_logs", tags=["_logs"])
 
 
