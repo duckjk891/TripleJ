@@ -17,15 +17,19 @@ export const STAR_IDENTITY_TITLE = '본인확인이 필요해요';
 export const STAR_IDENTITY_MESSAGE = '★은 휴대폰 본인확인을 한 회원만 살 수 있어요. 본인확인은 한 번만 하면 돼요.';
 // 어린이(만 13세 미만) 구매 불가 (대표 12-19 "어린이 계정은 구매 막는 걸로")
 export const STAR_CHILD_MESSAGE = '어린이 계정은 ★을 살 수 없어요.';
+// 1년 안에 ★을 쓴 뒤 환불받은 게 2번째부터 구매 제한 (대표 12-19 "1년에 2번째부터")
+export const STAR_REFUND_LIMIT_MESSAGE =
+  '★을 쓴 뒤 환불받은 기록이 있어 지금은 ★을 살 수 없어요. 고객센터(공식 계정 메시지)로 문의해 주세요.';
 
 /** 구매 버튼을 눌렀을 때 할 일. 예전 서버(purchase 없음)면 계정 표시 유무로 판단. */
 export function starPurchaseGate(
   purchase: StarPurchaseEligibility | null | undefined,
   accountToken: string | null | undefined,
-): 'buy' | 'need_identity' | 'child' | 'retry' {
+): 'buy' | 'need_identity' | 'child' | 'refund_limit' | 'retry' {
   if (purchase && purchase.allowed === false) {
     if (purchase.reason === 'need_identity') return 'need_identity';
     if (purchase.reason === 'child') return 'child';
+    if (purchase.reason === 'refund_limit') return 'refund_limit';
     return 'retry';
   }
   return accountToken ? 'buy' : 'retry';

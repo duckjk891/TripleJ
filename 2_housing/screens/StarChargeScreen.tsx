@@ -14,7 +14,7 @@ import {
   isStarIapSupported, onStarIapEvent, ensureStarIap, fetchStarStorePrices, buyStar, resumePendingStarPurchases,
 } from '../services/starIap';
 import {
-  STAR_PRODUCTS, STAR_IDENTITY_TITLE, STAR_IDENTITY_MESSAGE, STAR_CHILD_MESSAGE, priceLabel, productSubLabel,
+  STAR_PRODUCTS, STAR_IDENTITY_TITLE, STAR_IDENTITY_MESSAGE, STAR_CHILD_MESSAGE, STAR_REFUND_LIMIT_MESSAGE, priceLabel, productSubLabel,
   starPurchaseGate, shownStars,
   type StarPurchaseEligibility,
 } from '../utils/starPurchaseLogic';
@@ -99,6 +99,11 @@ export default function StarChargeScreen() {
     if (gate === 'child') {
       console.info('[StarCharge] 어린이 계정 구매 불가', { product: p.product_id });
       showAlert('★ 충전', STAR_CHILD_MESSAGE);
+      return;
+    }
+    if (gate === 'refund_limit') {
+      console.info('[StarCharge] 환불 제한', { product: p.product_id });
+      showAlert('★ 충전', STAR_REFUND_LIMIT_MESSAGE);
       return;
     }
     if (gate === 'retry') {
