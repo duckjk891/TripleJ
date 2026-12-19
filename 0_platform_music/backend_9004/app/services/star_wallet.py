@@ -135,7 +135,9 @@ async def _append(d, user_id: str, kind: str, ref: str, stars, coupons: int = 0,
         bal = _balance_of(last)
         if check:
             check(bal)
-        ds, dc, de = (stars(bal) if callable(stars) else (stars, coupons, event))
+        r = stars(bal) if callable(stars) else (stars, coupons, event)
+        ds, dc, de = r[:3]
+        more = r[3] if len(r) > 3 else None  # 잔액을 보고 정한 기록(예: used_before_refund)
         doc = {
             "user_id": user_id,
             "seq": int((last or {}).get("seq", 0)) + 1,
@@ -151,6 +153,8 @@ async def _append(d, user_id: str, kind: str, ref: str, stars, coupons: int = 0,
         }
         if extra:
             doc.update(extra)
+        if more:
+            doc.update(more)
         try:
             await d[LEDGER].insert_one(doc)
             return {"applied": True, "entry": doc}
@@ -239,16 +243,24 @@ async def revoke_purchase(purchase_id: str, *, reason: str = "refund", db=None) 
     )
     if not granted:
         return {"revoked": False, "reason": "not_granted", "user_id": user_id}
+    gs, gc = int(granted["stars"]), int(granted["coupons"])
+
+    def delta(bal):
+        # "★을 쓴 뒤 환불"인지 — 환불 직전 잔액으로 이 결제분(산 ★·덤 쿠폰)을 다 거둘 수 없으면 쓴 것으로 본다.
+        # (대표 12-19: 쓰지 않은 ★의 청약철회는 세지 않는다)
+        used = bal["stars"] < gs or bal["coupons"] < gc
+        return (-gs, -gc, 0, {"used_before_refund": used})
+
     res = await _append(
-        d, user_id, "refund", "refund:" + purchase_id,
-        -int(granted["stars"]), -int(granted["coupons"]),
+        d, user_id, "refund", "refund:" + purchase_id, delta,
         extra={"product_id": rec.get("product_id"), "platform": rec.get("platform"),
                "purchase_id": purchase_id, "reason": reason},
     )
+    used = bool(res["entry"].get("used_before_refund"))
     bal = await get_balance(user_id, db)
     if bal["in_debt"]:
         logger.warning("[Star] user %s in debt after refund %s", str(user_id)[:8], purchase_id[:24])
-    return {"revoked": res["applied"], "user_id": user_id, "balance": bal}
+    return {"revoked": res["applied"], "user_id": user_id, "balance": bal, "used_before_refund": used}
 
 
 # ---------------------------------------------------------------------------

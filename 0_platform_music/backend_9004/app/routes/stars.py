@@ -24,7 +24,7 @@ import hmac
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -114,6 +114,68 @@ async def _note(d, key: str, doc: dict) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# 환불 제한 (대표 12-19 "1년에 2번째부터")
+#   사람(CI)별로 "★을 쓴 뒤 스토어에서 환불받은 경우"만 센다. 안 쓴 ★의 청약철회는 세지 않는다.
+#   1번째: 회수(이미 썼으면 잔액 마이너스) + 안내. 1년 안 2번째: 구매 제한.
+#   고객센터 확인 뒤 관리자가 풀면(unblock) 그 전 기록은 더 이상 세지 않는다.
+# ---------------------------------------------------------------------------
+STRIKES = "star_refund_strikes"      # _id = purchase_id
+UNBLOCKS = "star_purchase_unblocks"  # _id = 사람 키(ci:<hash> / user:<id>)
+REFUND_LIMIT = 2
+REFUND_WINDOW_DAYS = 365
+
+
+async def _ci_of(user_id: str) -> Optional[str]:
+    """users.ci_hash (테스트는 바꿔 끼운다)."""
+    row = await _identity_row(user_id)
+    return (row or {}).get("ci_hash") if row else None
+
+
+def _person_key(user_id: str, ci_hash: Optional[str]) -> str:
+    return ("ci:" + ci_hash) if ci_hash else ("user:" + str(user_id))
+
+
+async def _revoke(purchase_id: str, *, reason: str, db=None) -> dict:
+    """스토어 환불 회수 + 쓴 뒤 환불이면 환불 기록(같은 결제는 한 번만)."""
+    res = await sw.revoke_purchase(purchase_id, reason=reason, db=db)
+    if res.get("used_before_refund") and res.get("user_id"):
+        d = db if db is not None else get_mongo()
+        uid = res["user_id"]
+        try:
+            ci = await _ci_of(uid)
+        except Exception as e:  # noqa: BLE001 — CI 를 못 읽어도 계정 기준으로는 남긴다
+            logger.error("[Star] ci lookup failed user=%s err=%s", uid[:8], type(e).__name__)
+            ci = None
+        try:
+            await d[STRIKES].insert_one({"_id": purchase_id, "key": _person_key(uid, ci), "user_id": uid,
+                                         "reason": reason, "at": datetime.now(timezone.utc)})
+            logger.warning("[Star] refund-after-use recorded user=%s purchase=%s", uid[:8], purchase_id[:24])
+        except Exception:
+            pass  # 이미 기록됨(같은 환불 알림 반복)
+    return res
+
+
+async def refund_strike_count(user_id: str, ci_hash: Optional[str], *, db=None) -> int:
+    d = db if db is not None else get_mongo()
+    key = _person_key(user_id, ci_hash)
+    since = datetime.now(timezone.utc) - timedelta(days=REFUND_WINDOW_DAYS)
+    ub = await d[UNBLOCKS].find_one({"_id": key})
+    if ub and ub.get("at") and _aware(ub["at"]) > since:
+        since = _aware(ub["at"])
+    # CI 로 센 기록 + (CI 가 생기기 전) 이 계정으로 센 기록
+    keys = list({key, "user:" + str(user_id)})
+    n = 0
+    async for s in d[STRIKES].find({"key": {"$in": keys}}):
+        if _aware(s["at"]) > since:
+            n += 1
+    return n
+
+
+def _aware(t: datetime) -> datetime:
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
 async def handle_apple_notification(signed_payload: str, *, db=None) -> dict:
     d = db if db is not None else get_mongo()
     payload = iv.decode_apple_jws(signed_payload)
@@ -136,7 +198,7 @@ async def handle_apple_notification(signed_payload: str, *, db=None) -> dict:
     if not tx.get("revocationDate"):
         logger.warning("[Star] apple %s notice but tx not revoked tid=%s", ntype, tid)
         return {"handled": False, "reason": "not_revoked"}
-    res = await sw.revoke_purchase("apple:" + tid, reason="apple_" + str(ntype).lower(), db=db)
+    res = await _revoke("apple:" + tid, reason="apple_" + str(ntype).lower(), db=db)
     return {"handled": True, **{k: v for k, v in res.items() if k != "balance"}}
 
 
@@ -161,7 +223,7 @@ async def handle_google_notification(msg: dict, *, db=None) -> dict:
         # 알림 내용은 믿지 않고 구글 환불 목록에서 다시 확인
         if not await _google_is_voided(token, event_ms - 3 * 86400 * 1000):
             return {"handled": False, "reason": "not_in_voided_list"}
-        res = await sw.revoke_purchase("google:" + token, reason="google_voided", db=db)
+        res = await _revoke("google:" + token, reason="google_voided", db=db)
         return {"handled": True, **{k: v for k, v in res.items() if k != "balance"}}
 
     one = msg.get("oneTimeProductNotification")
@@ -192,7 +254,7 @@ async def sync_google_voided(days: int = 30, *, db=None) -> dict:
         if not tok:
             continue
         seen += 1
-        res = await sw.revoke_purchase("google:" + tok, reason="google_voided_sync", db=db)
+        res = await _revoke("google:" + tok, reason="google_voided_sync", db=db)
         revoked += 1 if res.get("revoked") else 0
     return {"seen": seen, "revoked": revoked}
 
@@ -227,8 +289,9 @@ def _is_child_buyer(user_id: str, birth_date) -> bool:
     return kp.age_group(birth_date) == kp.AGE_CHILD
 
 
-async def purchase_eligibility(user_id: str) -> dict:
-    """{allowed, reason}. reason: need_identity(본인확인 안 함) · child(어린이) · check_failed(조회 실패, 막음)."""
+async def purchase_eligibility(user_id: str, *, db=None) -> dict:
+    """{allowed, reason}. reason: need_identity(본인확인 안 함) · child(어린이) ·
+    refund_limit(1년 안 쓴 뒤 환불 2번째부터) · check_failed(조회 실패, 막음)."""
     try:
         row = await _identity_row(user_id)
     except Exception as e:  # noqa: BLE001 — 결제는 확인 못 하면 막는다(fail-closed)
@@ -238,6 +301,13 @@ async def purchase_eligibility(user_id: str) -> dict:
         return {"allowed": False, "reason": "need_identity"}
     if _is_child_buyer(user_id, row.get("birth_date")):
         return {"allowed": False, "reason": "child"}
+    try:
+        strikes = await refund_strike_count(user_id, row["ci_hash"], db=db)
+    except Exception as e:  # noqa: BLE001
+        logger.error("[Star] strike lookup failed user=%s err=%s", str(user_id)[:8], type(e).__name__)
+        return {"allowed": False, "reason": "check_failed"}
+    if strikes >= REFUND_LIMIT:
+        return {"allowed": False, "reason": "refund_limit"}
     return {"allowed": True, "reason": None}
 
 
@@ -330,6 +400,40 @@ async def notify_google(request: Request, token: str = Query("")):
     except Exception:
         logger.exception("[Star] google notice failed")
         return JSONResponse(status_code=503, content={"ok": False})
+
+
+class UnblockIn(BaseModel):
+    user_id: str
+    note: Optional[str] = None
+
+
+@admin_router.get("/refund-strikes")
+async def admin_refund_strikes(user_id: str = Query(...), current_user=Depends(get_admin_user)):
+    """고객센터용: 이 회원(같은 CI 포함)의 '쓴 뒤 환불' 기록과 지금 구매 가능 여부."""
+    ci = await _ci_of(user_id)
+    d = get_mongo()
+    key = _person_key(user_id, ci)
+    items = []
+    async for s in d[STRIKES].find({"key": {"$in": list({key, "user:" + user_id})}}).sort("at", -1):
+        items.append({"purchase_id": s["_id"], "user_id": s["user_id"], "reason": s.get("reason"),
+                      "at": _aware(s["at"]).isoformat()})
+    ub = await d[UNBLOCKS].find_one({"_id": key})
+    return {"strikes": items, "counted": await refund_strike_count(user_id, ci),
+            "unblocked_at": _aware(ub["at"]).isoformat() if ub else None,
+            "eligibility": await purchase_eligibility(user_id)}
+
+
+@admin_router.post("/unblock")
+async def admin_unblock(body: UnblockIn, current_user=Depends(get_admin_user)):
+    """고객센터 확인 뒤 구매 제한 풀기 — 지금까지의 환불 기록은 더 이상 세지 않는다."""
+    ci = await _ci_of(body.user_id)
+    key = _person_key(body.user_id, ci)
+    await get_mongo()[UNBLOCKS].update_one(
+        {"_id": key},
+        {"$set": {"at": datetime.now(timezone.utc), "by": str(current_user.get("id")), "note": body.note,
+                  "user_id": body.user_id}}, upsert=True)
+    logger.warning("[Star] purchase unblocked user=%s by=%s", body.user_id[:8], str(current_user.get("id"))[:8])
+    return {"ok": True, "eligibility": await purchase_eligibility(body.user_id)}
 
 
 @admin_router.post("/sync-google-voided")

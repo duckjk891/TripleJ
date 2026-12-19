@@ -475,7 +475,7 @@ async def test_history_and_separate_from_points(db):
     (None, False, "need_identity"),
     ("boom", False, "check_failed"),
 ])
-async def test_purchase_eligibility(monkeypatch, row, allowed, reason):
+async def test_purchase_eligibility(monkeypatch, db, row, allowed, reason):
     from app.routes import stars as st
 
     async def fake(uid):
@@ -505,7 +505,7 @@ async def test_products_hides_account_token_when_not_verified(monkeypatch, db):
 
 
 # --- 어린이(만 13세 미만) 구매 불가 (대표 12-19) -----------------------------------
-async def test_child_cannot_buy_even_if_verified(monkeypatch):
+async def test_child_cannot_buy_even_if_verified(monkeypatch, db):
     from datetime import date
     from app.routes import stars as st
 
@@ -553,3 +553,66 @@ async def test_spend_mixed_buckets_in_one_go(db):
     await sw.revoke_purchase("apple:t8", db=db)
     b = await sw.get_balance("u8", db)
     assert b["event"] == 0 and b["stars"] == 3 - 5 and b["coupons"] == -2 and b["in_debt"]
+
+
+# --- 환불 제한: 1년 안 "쓴 뒤 환불" 2번째부터 구매 제한 (대표 12-19) ------------------
+@pytest.fixture
+def people(monkeypatch):
+    """회원 → (CI, 본인확인). 같은 CI 두 계정도 만들 수 있게."""
+    table = {}
+
+    async def row(uid):
+        ci = table.get(uid)
+        return {"is_verified": True, "ci_hash": ci, "birth_date": None} if ci else None
+
+    async def ci_of(uid):
+        return table.get(uid)
+    monkeypatch.setattr(routes, "_identity_row", row)
+    monkeypatch.setattr(routes, "_ci_of", ci_of)
+    return table
+
+
+async def _refund(db, tid):
+    return await routes._revoke("apple:" + tid, reason="apple_refund", db=db)
+
+
+async def test_unused_refund_not_counted(db, people):
+    people["a1"] = "ciA"
+    for i in range(3):                                     # 안 쓰고 환불(청약철회) 3번
+        await _give(db, "a1", "star_3", "nu%d" % i)
+        r = await _refund(db, "nu%d" % i)
+        assert r["revoked"] and r["used_before_refund"] is False
+    assert await routes.refund_strike_count("a1", "ciA", db=db) == 0
+    assert (await routes.purchase_eligibility("a1", db=db))["allowed"] is True
+
+
+async def test_second_used_refund_blocks_same_ci_and_admin_unblock(db, people):
+    people["b1"] = "ciB"
+    people["b2"] = "ciB"                                   # 같은 사람의 다른 계정
+    await _give(db, "b1", "star_3", "u1")
+    await sw.spend("b1", "v1", db=db)                      # 쓴 뒤
+    r = await _refund(db, "u1")                            # 1번째 환불
+    assert r["used_before_refund"] is True and r["balance"]["in_debt"]
+    await _refund(db, "u1")                                # 같은 환불 알림 반복 → 한 번만 센다
+    assert await routes.refund_strike_count("b1", "ciB", db=db) == 1
+    assert (await routes.purchase_eligibility("b1", db=db))["allowed"] is True
+
+    await _give(db, "b2", "star_1", "u2")
+    await sw.spend("b2", "v2", db=db)
+    await _refund(db, "u2")                                # 다른 계정, 같은 CI → 2번째
+    for uid in ("b1", "b2"):
+        assert (await routes.purchase_eligibility(uid, db=db)) == {"allowed": False, "reason": "refund_limit"}
+
+    # 관리자 풀기 → 그 전 기록은 안 센다
+    await db[routes.UNBLOCKS].insert_one({"_id": "ci:ciB", "at": datetime.now(timezone.utc)})
+    assert (await routes.purchase_eligibility("b2", db=db))["allowed"] is True
+
+
+async def test_old_strikes_outside_one_year_ignored(db, people):
+    people["c1"] = "ciC"
+    old = datetime.now(timezone.utc) - timedelta(days=400)
+    await db[routes.STRIKES].insert_many([
+        {"_id": "apple:o1", "key": "ci:ciC", "user_id": "c1", "at": old},
+        {"_id": "apple:o2", "key": "ci:ciC", "user_id": "c1", "at": datetime.now(timezone.utc)},
+    ])
+    assert await routes.refund_strike_count("c1", "ciC", db=db) == 1
