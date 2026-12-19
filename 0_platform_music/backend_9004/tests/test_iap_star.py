@@ -502,3 +502,54 @@ async def test_products_hides_account_token_when_not_verified(monkeypatch, db):
     monkeypatch.setattr(st, "_identity_row", verified)
     r = await st.products(current_user={"id": "00000000-0000-0000-0000-000000000002"})
     assert r["account_token"] and r["purchase"]["allowed"] is True
+
+
+# --- 어린이(만 13세 미만) 구매 불가 (대표 12-19) -----------------------------------
+async def test_child_cannot_buy_even_if_verified(monkeypatch):
+    from datetime import date
+    from app.routes import stars as st
+
+    today = date.today()
+    child_birth = date(today.year - 10, 1, 1)
+    adult_birth = date(today.year - 30, 1, 1)
+    teen_birth = date(today.year - 16, 1, 1)
+    for birth, expect in ((child_birth, "child"), (adult_birth, None), (teen_birth, None)):
+        async def row(uid, b=birth):
+            return {"is_verified": True, "ci_hash": "h", "birth_date": b}
+        monkeypatch.setattr(st, "_identity_row", row)
+        r = await st.purchase_eligibility("00000000-0000-0000-0000-000000000003")
+        assert r["reason"] == expect and r["allowed"] is (expect is None)
+
+
+# --- 차감 순서: 이벤트 ★ → 덤 쿠폰 → 산 ★ (대표 12-19) -------------------------------
+async def test_spend_order_event_coupon_paid(db):
+    await _give(db, "u9", "star_3", "t9")             # 산 ★3 + 쿠폰1
+    await sw.grant_event("u9", "xmas:u9", amount=2, db=db)
+    again = await sw.grant_event("u9", "xmas:u9", amount=2, db=db)
+    assert not again["granted"]                        # 같은 이벤트는 한 번만
+    b = await sw.get_balance("u9", db)
+    assert (b["event"], b["coupons"], b["stars"], b["total"]) == (2, 1, 3, 6)
+
+    steps = []
+    for i in range(4):
+        r = await sw.spend("u9", "v%d" % i, db=db)
+        e = r["entry"]
+        steps.append((e["event"], e["coupons"], e["stars"]))
+    assert steps == [(-1, 0, 0), (-1, 0, 0), (0, -1, 0), (0, 0, -1)]
+
+    r = await sw.spend("u9", "big", amount=2, db=db)   # 남은 산 ★2
+    assert r["balance"]["total"] == 0
+    c = await sw.cancel_spend("u9", "v0", db=db)       # 이벤트 ★로 쓴 건 이벤트 ★로 돌려받음
+    assert c["balance"]["event"] == 1 and c["balance"]["stars"] == 0
+
+
+async def test_spend_mixed_buckets_in_one_go(db):
+    await _give(db, "u8", "star_5", "t8")              # 산 ★5 + 쿠폰2
+    await sw.grant_event("u8", "e1", amount=1, db=db)
+    r = await sw.spend("u8", "big", amount=5, db=db)
+    e = r["entry"]
+    assert (e["event"], e["coupons"], e["stars"]) == (-1, -2, -2)
+    # 환불 회수는 산 ★·쿠폰만, 이벤트 ★은 건드리지 않는다
+    await sw.revoke_purchase("apple:t8", db=db)
+    b = await sw.get_balance("u8", db)
+    assert b["event"] == 0 and b["stars"] == 3 - 5 and b["coupons"] == -2 and b["in_debt"]

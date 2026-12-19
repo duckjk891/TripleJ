@@ -214,11 +214,21 @@ async def _identity_row(user_id: str):
 
     async with _pgmod._pool.acquire() as conn:
         return await conn.fetchrow(
-            "SELECT is_verified, ci_hash FROM users WHERE id = $1", _uuid.UUID(str(user_id)))
+            "SELECT is_verified, ci_hash, birth_date FROM users WHERE id = $1", _uuid.UUID(str(user_id)))
+
+
+def _is_child_buyer(user_id: str, birth_date) -> bool:
+    """어린이(만 13세 미만, 본인확인 생년월일 기준)는 ★ 구매 불가 (대표 12-19 "어린이 계정은 구매 막는 걸로").
+    어린이 모드 킬 스위치와 상관없이 막는다 — 결제는 켜짐/꺼짐에 따라 달라지면 안 된다."""
+    from ..services import kids_policy as kp
+
+    if kp.is_forced_child(user_id):
+        return True
+    return kp.age_group(birth_date) == kp.AGE_CHILD
 
 
 async def purchase_eligibility(user_id: str) -> dict:
-    """{allowed, reason}. reason: need_identity(본인확인 안 함) · check_failed(조회 실패, 막음)."""
+    """{allowed, reason}. reason: need_identity(본인확인 안 함) · child(어린이) · check_failed(조회 실패, 막음)."""
     try:
         row = await _identity_row(user_id)
     except Exception as e:  # noqa: BLE001 — 결제는 확인 못 하면 막는다(fail-closed)
@@ -226,6 +236,8 @@ async def purchase_eligibility(user_id: str) -> dict:
         return {"allowed": False, "reason": "check_failed"}
     if not row or not row["is_verified"] or not row["ci_hash"]:
         return {"allowed": False, "reason": "need_identity"}
+    if _is_child_buyer(user_id, row.get("birth_date")):
+        return {"allowed": False, "reason": "child"}
     return {"allowed": True, "reason": None}
 
 

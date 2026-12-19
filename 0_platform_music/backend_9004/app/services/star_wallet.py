@@ -5,6 +5,7 @@
 잔액 종류 두 가지
   - stars   : 돈 주고 산 ★
   - coupons : 묶음 상품 덤 쿠폰 (쿠폰 1장 = ★1, 영상 1편)
+  - event   : 이벤트로 받은 ★ (12-19 추가, 환불 회수 대상 아님)
 
 설계 — 트랜잭션 없이 중복 지급·중복 차감을 막는다
   `star_ledger` 한 컬렉션이 원본이다. 문서 하나 = 잔액 변화 하나.
@@ -25,7 +26,7 @@
 
 쓰기(차감) — 반복 영상 기능에서 쓸 틀
   spend(user_id, ref="video:<작업ID>") / cancel_spend(...) 실패 시 되돌림.
-  쿠폰을 먼저 쓴다(SPEND_COUPON_FIRST). 대표 결정이 바뀌면 이 상수만 바꾼다.
+  차감 순서는 SPEND_ORDER = 이벤트 ★ → 덤 쿠폰 → 산 ★ (대표 12-19 확정).
 """
 
 import logging
@@ -50,7 +51,10 @@ PRODUCTS = {
     "star_10": {"stars": 10, "coupons": 3, "price_krw": 49900},
 }
 
-SPEND_COUPON_FIRST = True
+# 차감 순서 (대표 12-19 확정): 이벤트 ★ → 덤 쿠폰 → 산 ★
+#   산 ★을 맨 끝에 써야 환불 때 회수할 것이 남아 있을 가능성이 크다.
+SPEND_ORDER = ("event", "coupons", "stars")
+_BUCKETS = ("stars", "coupons", "event")
 _MAX_RETRY = 8
 _indexes_ready = False
 
@@ -95,14 +99,17 @@ async def _last(d, user_id: str) -> Optional[dict]:
 def _balance_of(last: Optional[dict]) -> dict:
     stars = int((last or {}).get("stars_after", 0))
     coupons = int((last or {}).get("coupons_after", 0))
+    event = int((last or {}).get("event_after", 0))   # 이벤트로 받은 ★ (12-19 추가, 예전 줄엔 없음 = 0)
     return {
         "stars": stars,
         "coupons": coupons,
-        "total": stars + coupons,
+        "event": event,
+        "total": stars + coupons + event,
         # 화면용: 빚(음수)은 0 으로 보인다. 쓸 수 있는지는 total > 0 으로 판단.
         "display_stars": max(0, stars),
         "display_coupons": max(0, coupons),
-        "in_debt": stars < 0 or coupons < 0,
+        "display_event": max(0, event),
+        "in_debt": stars < 0 or coupons < 0 or event < 0,
     }
 
 
@@ -112,12 +119,12 @@ async def get_balance(user_id: str, db=None) -> dict:
     return _balance_of(await _last(d, str(user_id)))
 
 
-async def _append(d, user_id: str, kind: str, ref: str, stars: int, coupons: int,
-                  extra: Optional[dict] = None, check=None) -> dict:
+async def _append(d, user_id: str, kind: str, ref: str, stars, coupons: int = 0,
+                  extra: Optional[dict] = None, check=None, event: int = 0) -> dict:
     """ledger 에 한 줄 추가. 이미 같은 ref 가 있으면 그 줄을 돌려준다(applied=False).
 
     check(balance) 가 StarError 를 던지면 추가하지 않는다(잔액 부족 등).
-    stars/coupons 가 callable 이면 balance 를 받아 실제 변화량을 정한다(쿠폰 먼저 쓰기).
+    stars 가 callable 이면 balance 를 받아 (stars, coupons, event) 변화량을 돌려준다(차감 순서).
     """
     user_id = str(user_id)
     for _ in range(_MAX_RETRY):
@@ -128,7 +135,7 @@ async def _append(d, user_id: str, kind: str, ref: str, stars: int, coupons: int
         bal = _balance_of(last)
         if check:
             check(bal)
-        ds, dc = (stars(bal) if callable(stars) else (stars, coupons))
+        ds, dc, de = (stars(bal) if callable(stars) else (stars, coupons, event))
         doc = {
             "user_id": user_id,
             "seq": int((last or {}).get("seq", 0)) + 1,
@@ -136,8 +143,10 @@ async def _append(d, user_id: str, kind: str, ref: str, stars: int, coupons: int
             "ref": ref,
             "stars": int(ds),
             "coupons": int(dc),
+            "event": int(de),
             "stars_after": bal["stars"] + int(ds),
             "coupons_after": bal["coupons"] + int(dc),
+            "event_after": bal["event"] + int(de),
             "created_at": _now(),
         }
         if extra:
@@ -247,15 +256,29 @@ async def revoke_purchase(purchase_id: str, *, reason: str = "refund", db=None) 
 # ---------------------------------------------------------------------------
 
 def _split_spend(amount: int):
+    """SPEND_ORDER 차례로 깎는다. 돌려줌: (stars, coupons, event) 변화량(음수). 모자라면 마지막 칸이 음수."""
     def f(bal):
-        if SPEND_COUPON_FIRST:
-            use_c = min(amount, max(0, bal["coupons"]))
-            use_s = amount - use_c
-        else:
-            use_s = min(amount, max(0, bal["stars"]))
-            use_c = amount - use_s
-        return (-use_s, -use_c)
+        left = amount
+        use = {b: 0 for b in _BUCKETS}
+        for b in SPEND_ORDER:
+            take = min(left, max(0, bal[b]))
+            use[b] = take
+            left -= take
+        use[SPEND_ORDER[-1]] += left  # 모자란 만큼(check 가 미리 막는다)
+        return (-use["stars"], -use["coupons"], -use["event"])
     return f
+
+
+async def grant_event(user_id: str, ref: str, *, amount: int, note: Optional[str] = None, db=None) -> dict:
+    """이벤트 ★ 지급 틀(돌림판·보상 등). ref(예: "event:<이벤트ID>:<user>")가 같으면 한 번만.
+    환불 회수 대상이 아니고, 쓸 때 가장 먼저 쓴다."""
+    if amount <= 0:
+        raise StarError("잘못된 요청이에요.")
+    d = _db(db)
+    await ensure_indexes(db)
+    res = await _append(d, user_id, "event", "event:" + ref, 0, 0, event=amount,
+                        extra={"note": note} if note else None)
+    return {"granted": res["applied"], "balance": await get_balance(user_id, db)}
 
 
 async def spend(user_id: str, ref: str, *, amount: int = 1, note: Optional[str] = None, db=None) -> dict:
@@ -272,7 +295,7 @@ async def spend(user_id: str, ref: str, *, amount: int = 1, note: Optional[str] 
         if bal["in_debt"] or bal["total"] < amount:
             raise StarError("★이 모자라요. 충전한 뒤 다시 해 주세요.", code="insufficient", status=402)
         split = _split_spend(amount)(bal)
-        if bal["stars"] + split[0] < 0 or bal["coupons"] + split[1] < 0:
+        if bal["stars"] + split[0] < 0 or bal["coupons"] + split[1] < 0 or bal["event"] + split[2] < 0:
             raise StarError("★이 모자라요. 충전한 뒤 다시 해 주세요.", code="insufficient", status=402)
 
     res = await _append(d, user_id, "spend", "spend:" + ref, _split_spend(amount), None,
@@ -288,7 +311,7 @@ async def cancel_spend(user_id: str, ref: str, *, db=None) -> dict:
     if not spent:
         return {"cancelled": False, "reason": "not_spent"}
     res = await _append(d, user_id, "spend_cancel", "spend_cancel:" + ref,
-                        -int(spent["stars"]), -int(spent["coupons"]))
+                        -int(spent["stars"]), -int(spent["coupons"]), event=-int(spent.get("event", 0)))
     return {"cancelled": res["applied"], "balance": await get_balance(user_id, db)}
 
 
@@ -301,6 +324,7 @@ _KIND_LABEL = {
     "refund": "환불 회수",
     "spend": "영상 만들기",
     "spend_cancel": "사용 취소",
+    "event": "이벤트 ★",
 }
 
 
@@ -321,6 +345,8 @@ async def history(user_id: str, *, limit: int = 30, before_seq: Optional[int] = 
             "coupons": e["coupons"],
             "stars_after": e["stars_after"],
             "coupons_after": e["coupons_after"],
+            "event": e.get("event", 0),
+            "event_after": e.get("event_after", 0),
             "product_id": e.get("product_id"),
             "created_at": e["created_at"].isoformat() if hasattr(e.get("created_at"), "isoformat") else None,
         })
