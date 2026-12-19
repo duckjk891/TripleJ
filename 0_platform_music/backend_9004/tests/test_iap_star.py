@@ -465,3 +465,40 @@ async def test_history_and_separate_from_points(db):
     # 기존 ⭐ 포인트 컬렉션은 건드리지 않는다
     assert "point_balances" not in await db.list_collection_names()
     assert "point_events" not in await db.list_collection_names()
+
+
+# --- 구매 자격: 본인확인(CI) 회원만 (대표 12-19) ---------------------------------
+@pytest.mark.parametrize("row,allowed,reason", [
+    ({"is_verified": True, "ci_hash": "h"}, True, None),
+    ({"is_verified": False, "ci_hash": None}, False, "need_identity"),
+    ({"is_verified": True, "ci_hash": None}, False, "need_identity"),
+    (None, False, "need_identity"),
+    ("boom", False, "check_failed"),
+])
+async def test_purchase_eligibility(monkeypatch, row, allowed, reason):
+    from app.routes import stars as st
+
+    async def fake(uid):
+        if row == "boom":
+            raise RuntimeError("pg down")
+        return row
+    monkeypatch.setattr(st, "_identity_row", fake)
+    r = await st.purchase_eligibility("00000000-0000-0000-0000-000000000001")
+    assert r == {"allowed": allowed, "reason": reason}
+
+
+async def test_products_hides_account_token_when_not_verified(monkeypatch, db):
+    from app.routes import stars as st
+
+    async def unverified(uid):
+        return {"is_verified": False, "ci_hash": None}
+    monkeypatch.setattr(st, "_identity_row", unverified)
+    r = await st.products(current_user={"id": "00000000-0000-0000-0000-000000000002"})
+    assert r["account_token"] is None and r["purchase"]["reason"] == "need_identity"
+    assert len(r["products"]) == 4
+
+    async def verified(uid):
+        return {"is_verified": True, "ci_hash": "h"}
+    monkeypatch.setattr(st, "_identity_row", verified)
+    r = await st.products(current_user={"id": "00000000-0000-0000-0000-000000000002"})
+    assert r["account_token"] and r["purchase"]["allowed"] is True

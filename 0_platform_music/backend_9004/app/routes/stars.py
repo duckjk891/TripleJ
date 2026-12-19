@@ -201,11 +201,47 @@ async def sync_google_voided(days: int = 30, *, db=None) -> dict:
 # 라우트
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 구매 자격 — 본인확인(CI) 회원만 산다 (대표 12-19: "본인확인을 해야 구매를 할 수 있도록")
+# 스토어 결제창을 열기 전에 막는다. 이미 돈이 나간 영수증(purchase/*)은 자격과 무관하게 지급한다
+# (결제됐는데 ★이 안 들어오는 사고를 막기 위해).
+# ---------------------------------------------------------------------------
+
+async def _identity_row(user_id: str):
+    """users 에서 본인확인 상태를 매번 새로 읽는다(세션 값 불신). 테스트는 이 함수를 바꿔 끼운다."""
+    import uuid as _uuid
+    from ..database import postgres as _pgmod
+
+    async with _pgmod._pool.acquire() as conn:
+        return await conn.fetchrow(
+            "SELECT is_verified, ci_hash FROM users WHERE id = $1", _uuid.UUID(str(user_id)))
+
+
+async def purchase_eligibility(user_id: str) -> dict:
+    """{allowed, reason}. reason: need_identity(본인확인 안 함) · check_failed(조회 실패, 막음)."""
+    try:
+        row = await _identity_row(user_id)
+    except Exception as e:  # noqa: BLE001 — 결제는 확인 못 하면 막는다(fail-closed)
+        logger.error("[Star] eligibility lookup failed user=%s err=%s", str(user_id)[:8], type(e).__name__)
+        return {"allowed": False, "reason": "check_failed"}
+    if not row or not row["is_verified"] or not row["ci_hash"]:
+        return {"allowed": False, "reason": "need_identity"}
+    return {"allowed": True, "reason": None}
+
+
 @router.get("/products")
 async def products(current_user=Depends(get_current_user)):
-    tok = await _remember_account(_uid(current_user))
+    uid = _uid(current_user)
     items = [{"product_id": k, **v, "total": v["stars"] + v["coupons"]} for k, v in sw.PRODUCTS.items()]
-    return {"products": items, "account_token": tok}
+    elig = await purchase_eligibility(uid)
+    # 자격이 없으면 결제에 쓰는 계정 표시(account_token)도 주지 않는다
+    tok = await _remember_account(uid) if elig["allowed"] else None
+    return {"products": items, "account_token": tok, "purchase": elig}
+
+
+@router.get("/eligibility")
+async def eligibility(current_user=Depends(get_current_user)):
+    return await purchase_eligibility(_uid(current_user))
 
 
 @router.get("/balance")
