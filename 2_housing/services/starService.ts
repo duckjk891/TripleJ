@@ -1,7 +1,7 @@
 // ★(영상 단위) 서버 API — 상품·잔액·내역·영수증 확인. 서버: app/routes/stars.py (feature/iap-star-backend).
 // 기존 ⭐ 포인트(pointsStore, /points/*)와 다른 잔액이다.
 import api from './api';
-import { interpretVerify, type StarBalance, type VerifyOutcome } from '../utils/starPurchaseLogic';
+import { interpretVerify, type StarBalance, type StarPurchaseEligibility, type VerifyOutcome } from '../utils/starPurchaseLogic';
 
 export type StarProduct = { product_id: string; stars: number; coupons: number; price_krw: number; total: number };
 export type StarHistoryItem = {
@@ -9,7 +9,7 @@ export type StarHistoryItem = {
   stars_after: number; coupons_after: number; product_id?: string | null; created_at?: string | null;
 };
 
-export async function getStarProducts(): Promise<{ products: StarProduct[]; account_token: string }> {
+export async function getStarProducts(): Promise<{ products: StarProduct[]; account_token: string | null; purchase?: StarPurchaseEligibility }> {
   const { data } = await api.get('/stars/products');
   return data;
 }

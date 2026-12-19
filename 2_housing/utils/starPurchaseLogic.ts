@@ -11,6 +11,22 @@ export const STAR_PRODUCTS = [
   { product_id: 'star_10', stars: 10, coupons: 3, price_krw: 49900 },
 ] as const;
 
+// --- 구매 자격: 본인확인(CI) 회원만 (대표 12-19 "본인확인을 해야 구매를 할 수 있도록") ---
+export type StarPurchaseEligibility = { allowed: boolean; reason: string | null };
+export const STAR_IDENTITY_TITLE = '본인확인이 필요해요';
+export const STAR_IDENTITY_MESSAGE = '★은 휴대폰 본인확인을 한 회원만 살 수 있어요. 본인확인은 한 번만 하면 돼요.';
+
+/** 구매 버튼을 눌렀을 때 할 일. 예전 서버(purchase 없음)면 계정 표시 유무로 판단. */
+export function starPurchaseGate(
+  purchase: StarPurchaseEligibility | null | undefined,
+  accountToken: string | null | undefined,
+): 'buy' | 'need_identity' | 'retry' {
+  if (purchase && purchase.allowed === false) {
+    return purchase.reason === 'need_identity' ? 'need_identity' : 'retry';
+  }
+  return accountToken ? 'buy' : 'retry';
+}
+
 export type StarProductId = (typeof STAR_PRODUCTS)[number]['product_id'];
 export const STAR_PRODUCT_IDS: string[] = STAR_PRODUCTS.map((p) => p.product_id);
 

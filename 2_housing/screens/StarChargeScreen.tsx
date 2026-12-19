@@ -13,8 +13,12 @@ import { getStarProducts, getStarHistory, type StarProduct, type StarHistoryItem
 import {
   isStarIapSupported, onStarIapEvent, ensureStarIap, fetchStarStorePrices, buyStar, resumePendingStarPurchases,
 } from '../services/starIap';
-import { STAR_PRODUCTS, priceLabel, productSubLabel } from '../utils/starPurchaseLogic';
+import {
+  STAR_PRODUCTS, STAR_IDENTITY_TITLE, STAR_IDENTITY_MESSAGE, priceLabel, productSubLabel, starPurchaseGate,
+  type StarPurchaseEligibility,
+} from '../utils/starPurchaseLogic';
 import { showAlert } from '../utils/appAlert';
+import { startIdentityVerify } from '../utils/identityVerify';
 
 const GOLD = colors.accent.secondary;
 
@@ -29,6 +33,7 @@ export default function StarChargeScreen() {
   const fetchBalance = useStarStore((s) => s.fetchBalance);
   const [products, setProducts] = useState<StarProduct[]>(STAR_PRODUCTS.map((p) => ({ ...p, total: p.stars + p.coupons })));
   const [accountToken, setAccountToken] = useState('');
+  const [purchase, setPurchase] = useState<StarPurchaseEligibility | null>(null);
   const [storePrices, setStorePrices] = useState<Record<string, string>>({});
   const [history, setHistory] = useState<StarHistoryItem[]>([]);
   const [buying, setBuying] = useState<string | null>(null);
@@ -40,6 +45,7 @@ export default function StarChargeScreen() {
       const r = await getStarProducts();
       if (r?.products?.length) setProducts(r.products);
       setAccountToken(r?.account_token || '');
+      setPurchase(r?.purchase ?? null);
     } catch (err: any) {
       console.warn('[StarCharge] 상품 조회 실패', { status: err?.response?.status });
     }
@@ -80,7 +86,16 @@ export default function StarChargeScreen() {
       showAlert('★ 충전', '★ 충전은 MAIDOL 앱에서 할 수 있어요.');
       return;
     }
-    if (!accountToken) {
+    const gate = starPurchaseGate(purchase, accountToken);
+    if (gate === 'need_identity') {
+      console.info('[StarCharge] 본인확인 필요', { product: p.product_id });
+      showAlert(STAR_IDENTITY_TITLE, STAR_IDENTITY_MESSAGE, [
+        { text: '나중에', style: 'cancel' },
+        { text: '본인확인하기', onPress: () => { startIdentityVerify('star_charge').finally(load); } },
+      ]);
+      return;
+    }
+    if (gate === 'retry') {
       showAlert('★ 충전', '잠시 후 다시 시도해 주세요.');
       load();
       return;

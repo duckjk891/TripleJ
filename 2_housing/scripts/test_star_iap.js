@@ -194,5 +194,16 @@ const BAL = { stars: 3, coupons: 1, total: 4, display_stars: 3, display_coupons:
     assert.strictEqual(events.pop().type, 'cancelled');
   });
 
+  await t('구매 자격: 본인확인 안 한 회원은 결제창 대신 본인확인(대표 12-19)', async () => {
+    const g = logic.starPurchaseGate;
+    assert.strictEqual(g({ allowed: false, reason: 'need_identity' }, null), 'need_identity');
+    assert.strictEqual(g({ allowed: false, reason: 'need_identity' }, 'tok'), 'need_identity');
+    assert.strictEqual(g({ allowed: false, reason: 'check_failed' }, null), 'retry');
+    assert.strictEqual(g({ allowed: true, reason: null }, 'tok'), 'buy');
+    assert.strictEqual(g({ allowed: true, reason: null }, ''), 'retry');
+    assert.strictEqual(g(undefined, 'tok'), 'buy'); // 예전 서버
+    assert.strictEqual(g(null, null), 'retry');
+  });
+
   console.log(`\n${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
