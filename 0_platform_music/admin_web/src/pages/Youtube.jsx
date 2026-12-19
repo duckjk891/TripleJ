@@ -18,6 +18,7 @@ const YT_VIDEO_BY_TITLE = {
   '집안일 송': 'tggQJuJonxs',
   '아직, 아이': 'KGrn6rYrLKs',
   '그냥 친구야': 'QEM2-4FC9i0',
+  '혼내줄 테야': 'ooFiNIBo82s',
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
