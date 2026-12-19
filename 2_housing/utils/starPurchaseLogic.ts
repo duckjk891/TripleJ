@@ -15,16 +15,25 @@ export const STAR_PRODUCTS = [
 export type StarPurchaseEligibility = { allowed: boolean; reason: string | null };
 export const STAR_IDENTITY_TITLE = '본인확인이 필요해요';
 export const STAR_IDENTITY_MESSAGE = '★은 휴대폰 본인확인을 한 회원만 살 수 있어요. 본인확인은 한 번만 하면 돼요.';
+// 어린이(만 13세 미만) 구매 불가 (대표 12-19 "어린이 계정은 구매 막는 걸로")
+export const STAR_CHILD_MESSAGE = '어린이 계정은 ★을 살 수 없어요.';
 
 /** 구매 버튼을 눌렀을 때 할 일. 예전 서버(purchase 없음)면 계정 표시 유무로 판단. */
 export function starPurchaseGate(
   purchase: StarPurchaseEligibility | null | undefined,
   accountToken: string | null | undefined,
-): 'buy' | 'need_identity' | 'retry' {
+): 'buy' | 'need_identity' | 'child' | 'retry' {
   if (purchase && purchase.allowed === false) {
-    return purchase.reason === 'need_identity' ? 'need_identity' : 'retry';
+    if (purchase.reason === 'need_identity') return 'need_identity';
+    if (purchase.reason === 'child') return 'child';
+    return 'retry';
   }
   return accountToken ? 'buy' : 'retry';
+}
+
+/** 화면에 보일 ★ 수 = 산 ★ + 이벤트 ★ (쿠폰은 따로 표시). 빚(음수)은 0. */
+export function shownStars(b: Partial<StarBalance> | null | undefined): number {
+  return (b?.display_stars ?? 0) + (b?.display_event ?? 0);
 }
 
 export type StarProductId = (typeof STAR_PRODUCTS)[number]['product_id'];
@@ -37,10 +46,12 @@ export type StarBalance = {
   display_stars: number;
   display_coupons: number;
   in_debt: boolean;
+  event?: number;          // 이벤트로 받은 ★ (12-19, 예전 서버엔 없음)
+  display_event?: number;
 };
 
 export const EMPTY_BALANCE: StarBalance = {
-  stars: 0, coupons: 0, total: 0, display_stars: 0, display_coupons: 0, in_debt: false,
+  stars: 0, coupons: 0, total: 0, display_stars: 0, display_coupons: 0, in_debt: false, event: 0, display_event: 0,
 };
 
 /** 스토어 구매 하나를 서버 확인 요청으로 바꾼다. 보낼 수 없으면 null. */

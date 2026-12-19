@@ -14,7 +14,8 @@ import {
   isStarIapSupported, onStarIapEvent, ensureStarIap, fetchStarStorePrices, buyStar, resumePendingStarPurchases,
 } from '../services/starIap';
 import {
-  STAR_PRODUCTS, STAR_IDENTITY_TITLE, STAR_IDENTITY_MESSAGE, priceLabel, productSubLabel, starPurchaseGate,
+  STAR_PRODUCTS, STAR_IDENTITY_TITLE, STAR_IDENTITY_MESSAGE, STAR_CHILD_MESSAGE, priceLabel, productSubLabel,
+  starPurchaseGate, shownStars,
   type StarPurchaseEligibility,
 } from '../utils/starPurchaseLogic';
 import { showAlert } from '../utils/appAlert';
@@ -95,6 +96,11 @@ export default function StarChargeScreen() {
       ]);
       return;
     }
+    if (gate === 'child') {
+      console.info('[StarCharge] 어린이 계정 구매 불가', { product: p.product_id });
+      showAlert('★ 충전', STAR_CHILD_MESSAGE);
+      return;
+    }
     if (gate === 'retry') {
       showAlert('★ 충전', '잠시 후 다시 시도해 주세요.');
       load();
@@ -113,7 +119,7 @@ export default function StarChargeScreen() {
     );
   }
 
-  const shown = balance?.display_stars ?? 0;
+  const shown = shownStars(balance);
   const coupons = balance?.display_coupons ?? 0;
   const bestId = products.length ? products[products.length - 1].product_id : '';
 

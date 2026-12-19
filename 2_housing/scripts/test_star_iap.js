@@ -203,6 +203,13 @@ const BAL = { stars: 3, coupons: 1, total: 4, display_stars: 3, display_coupons:
     assert.strictEqual(g({ allowed: true, reason: null }, ''), 'retry');
     assert.strictEqual(g(undefined, 'tok'), 'buy'); // 예전 서버
     assert.strictEqual(g(null, null), 'retry');
+    assert.strictEqual(g({ allowed: false, reason: 'child' }, null), 'child'); // 어린이 구매 불가(12-19)
+  });
+
+  await t('보이는 ★ = 산 ★ + 이벤트 ★, 빚은 0', async () => {
+    assert.strictEqual(logic.shownStars({ display_stars: 3, display_event: 2 }), 5);
+    assert.strictEqual(logic.shownStars({ display_stars: 3 }), 3); // 예전 서버
+    assert.strictEqual(logic.shownStars(null), 0);
   });
 
   console.log(`\n${passed} passed`);
