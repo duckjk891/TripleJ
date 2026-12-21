@@ -20,6 +20,7 @@ const YT_VIDEO_BY_TITLE = {
   '그냥 친구야': 'QEM2-4FC9i0',
   '혼내줄 테야': 'y2C2Lja4gn0',
   '네네 갑니다': 'pvRpcW8e6o0',
+  '남자가 고기도 못 굽냐': 'P1fZZkpTE9w',
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
