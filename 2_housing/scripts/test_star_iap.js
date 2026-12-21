@@ -38,7 +38,7 @@ const balances = [];
 const fakeIap = {
   ErrorCode: { UserCancelled: 'user-cancelled', Pending: 'pending' },
   initConnection: async () => true,
-  fetchProducts: async () => [{ id: 'star_1', displayPrice: '₩4,990' }],
+  fetchProducts: async () => [{ id: 'star_1', displayPrice: '₩4,900' }],
   requestPurchase: async (args) => { store.requested.push(args); return null; },
   finishTransaction: async ({ purchase }) => { if (store.finishThrows) throw new Error('already consumed'); store.finished.push(purchase); },
   getAvailablePurchases: async () => store.available.slice(),
@@ -91,10 +91,10 @@ const BAL = { stars: 3, coupons: 1, total: 4, display_stars: 3, display_coupons:
   // ---- 순수 로직 ----
   await t('상품 4종·가격·덤 쿠폰이 대표 확정값과 같다', () => {
     assert.deepStrictEqual(logic.STAR_PRODUCTS.map((p) => [p.product_id, p.stars, p.coupons, p.price_krw]), [
-      ['star_1', 1, 0, 4990], ['star_3', 3, 1, 14970], ['star_5', 5, 2, 24950], ['star_10', 10, 3, 49900]]);
-    assert.strictEqual(logic.productSubLabel({ stars: 3, price_krw: 14970 }, false), '4,990원 × 3');
-    assert.strictEqual(logic.productSubLabel({ stars: 10, price_krw: 49900 }, true), '가장 많이 담은 묶음');
-    assert.strictEqual(logic.priceLabel(4990), '4,990원');
+      ['star_1', 1, 0, 4900], ['star_3', 3, 1, 14700], ['star_5', 5, 2, 24500], ['star_10', 10, 3, 49000]]);
+    assert.strictEqual(logic.productSubLabel({ stars: 3, price_krw: 14700 }, false), '4,900원 × 3');
+    assert.strictEqual(logic.productSubLabel({ stars: 10, price_krw: 49000 }, true), '가장 많이 담은 묶음');
+    assert.strictEqual(logic.priceLabel(4900), '4,900원');
   });
   await t('영수증 확인 요청 만들기(애플=거래ID, 구글=토큰, 대기·다른 상품은 안 보냄)', () => {
     assert.deepStrictEqual(logic.verifyRequestFor('ios', { productId: 'star_3', transactionId: '2000000123' }),

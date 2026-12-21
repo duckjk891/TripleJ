@@ -5,10 +5,10 @@
 
 // 서버 PRODUCTS(app/services/star_wallet.py)와 같은 값. 화면은 서버 응답을 우선하고, 이 표는 서버가 안 될 때의 표시용.
 export const STAR_PRODUCTS = [
-  { product_id: 'star_1', stars: 1, coupons: 0, price_krw: 4990 },
-  { product_id: 'star_3', stars: 3, coupons: 1, price_krw: 14970 },
-  { product_id: 'star_5', stars: 5, coupons: 2, price_krw: 24950 },
-  { product_id: 'star_10', stars: 10, coupons: 3, price_krw: 49900 },
+  { product_id: 'star_1', stars: 1, coupons: 0, price_krw: 4900 },
+  { product_id: 'star_3', stars: 3, coupons: 1, price_krw: 14700 },
+  { product_id: 'star_5', stars: 5, coupons: 2, price_krw: 24500 },
+  { product_id: 'star_10', stars: 10, coupons: 3, price_krw: 49000 },
 ] as const;
 
 // --- 구매 자격: 본인확인(CI) 회원만 (대표 12-19 "본인확인을 해야 구매를 할 수 있도록") ---
