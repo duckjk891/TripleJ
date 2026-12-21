@@ -180,7 +180,7 @@ async def test_all_products_amounts(stores, db):
         stores.apple_prod[str(2000 + i)] = apple_tx(2000 + i, pid, user="u_" + pid)
         r = await routes.process_apple("u_" + pid, str(2000 + i))
         assert (r["balance"]["stars"], r["balance"]["coupons"]) == (s, c)
-    assert sw.PRODUCTS["star_10"]["price_krw"] == 49900 and sw.PRODUCTS["star_3"]["price_krw"] == 14970
+    assert sw.PRODUCTS["star_10"]["price_krw"] == 49000 and sw.PRODUCTS["star_3"]["price_krw"] == 14700
 
 
 async def test_apple_same_receipt_twice_grants_once(stores, db):

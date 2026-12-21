@@ -45,10 +45,10 @@ PURCHASES = "star_purchases"
 
 # 상품 (12-18 대표 확정). 상품 ID 는 제안 — 스토어 등록은 대표님이 같은 ID 로 한다.
 PRODUCTS = {
-    "star_1": {"stars": 1, "coupons": 0, "price_krw": 4990},
-    "star_3": {"stars": 3, "coupons": 1, "price_krw": 14970},
-    "star_5": {"stars": 5, "coupons": 2, "price_krw": 24950},
-    "star_10": {"stars": 10, "coupons": 3, "price_krw": 49900},
+    "star_1": {"stars": 1, "coupons": 0, "price_krw": 4900},
+    "star_3": {"stars": 3, "coupons": 1, "price_krw": 14700},
+    "star_5": {"stars": 5, "coupons": 2, "price_krw": 24500},
+    "star_10": {"stars": 10, "coupons": 3, "price_krw": 49000},
 }
 
 # 차감 순서 (대표 12-19 확정): 이벤트 ★ → 덤 쿠폰 → 산 ★
