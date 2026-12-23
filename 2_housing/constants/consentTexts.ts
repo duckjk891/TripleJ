@@ -13,7 +13,7 @@
 //    동의일로부터 2년마다 수신동의 여부 재확인
 //
 // 사업자 정보 확정(2026-07-30): (주)Lotus AI / 대표 이재규 / 사업자등록번호 334-87-04045 /
-//   통신판매업 신고 면제(자본금 1억원 미만) / 주소 #914, 9F, 293 Bupyeong-daero, Bupyeong-gu (Cheongcheon-dong, Incheon Content Business Support Center) /
+//   통신판매업 신고번호 제2026-인천부평-2045호 (인천광역시 부평구청) / 주소 인천광역시 부평구 부평대로 293, 부평테크시티 9층 914호(청천동) · #914, 9F, 293 Bupyeong-daero, Bupyeong-gu (Cheongcheon-dong, Incheon Content Business Support Center) /
 //   대표전화 032-650-5823 / 이메일 maidol_official@lotusai.co.kr / 개인정보보호책임자 김진주.
 //   → 표시는 Footer 컴포넌트에 반영됨. ⚠ 실제 이용약관·개인정보처리방침 페이지(현재 링크 '#')는 미작성.
 //   전체 문구는 정식 오픈 전 법률 검토 대상 (오픈전에확인할것리스트.md C 섹션).

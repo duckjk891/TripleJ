@@ -77,7 +77,7 @@ export default function PolicySheet({ visible, title, body, onClose, variant = '
 }
 
 // 사업자 정보(전자상거래법 표기) — MAIDOL Footer 구성(정보 + 이용약관/개인정보처리방침/고객센터 링크).
-// 설정 하단·로그인 하단에 공용 표기. 통신판매업 신고 면제 문구는 표시 의무 아님 → 미표기.
+// 설정 하단·로그인 하단에 공용 표기. 통신판매업 신고번호·신고기관은 전자상거래법상 표시 사항(2026-12-21 부평구청 변경 신고증).
 export function CompanyFooter({ onOpenPolicy }: { onOpenPolicy?: (key: 'terms' | 'privacy') => void }) {
   // v3.194: 로그인 화면에서 소셜 버튼 바로 아래라 오탭으로 메일 앱이 열리는 사고 방지 — 확인 다이얼로그 경유
   const openMail = () => {
@@ -110,6 +110,8 @@ export function CompanyFooter({ onOpenPolicy }: { onOpenPolicy?: (key: 'terms' |
         MAIDOL | My AI Idol{'\n'}
         AI로 만든 음악을 공유하는 플랫폼{'\n'}
         주식회사 로터스에이아이 | 대표 이재규 | 사업자등록번호 334-87-04045{'\n'}
+        통신판매업 신고번호 제2026-인천부평-2045호 (인천광역시 부평구청){'\n'}
+        인천광역시 부평구 부평대로 293, 부평테크시티 9층 914호(청천동){'\n'}
         #914, 9F, 293 Bupyeong-daero, Bupyeong-gu (Cheongcheon-dong, Incheon Content Business Support Center){'\n'}
         대표전화 032-650-5823 | 이메일 maidol_official@lotusai.co.kr{'\n'}
         개인정보보호책임자 김진주{'\n'}
