@@ -23,6 +23,7 @@ const YT_VIDEO_BY_TITLE = {
   '남자가 고기도 못 굽냐': 'P1fZZkpTE9w',
   '어른이 되고 싶었지': 'DCGiW3MTlS4',
   '두툼 두툼': '6S1A-sAYXhw',
+  '본전': '2iaAr6dljuI',
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
