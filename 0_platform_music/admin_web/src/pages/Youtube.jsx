@@ -24,6 +24,7 @@ const YT_VIDEO_BY_TITLE = {
   '어른이 되고 싶었지': 'DCGiW3MTlS4',
   '두툼 두툼': '6S1A-sAYXhw',
   '본전': '2iaAr6dljuI',
+  '맛있는 게 너무 많아': 'wqyG1ZfkWdM',
 };
 
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
